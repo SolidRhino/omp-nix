@@ -1,0 +1,146 @@
+# Repository Guidelines
+
+## Project Overview
+
+`omp-nix` packages **oh-my-pi** (`omp`) — a coding agent shipped by
+[can1357/oh-my-pi](https://github.com/can1357/oh-my-pi) as prebuilt Bun single-file executables.
+There is **no application source here**: the repo downloads release binaries, hashes them, and
+exposes them as a Nix flake (package + overlay). CI tracks upstream releases and rewrites
+`versions.json`.
+
+Published flake ref: `github:SolidRhino/omp-nix`. `upstream` points at `yuxqiu/omp-nix`; both are
+forks of the same layout, so upstream's README/URLs are not authoritative for this repo.
+
+## Architecture & Data Flow
+
+```
+can1357/oh-my-pi GitHub release (4 assets)
+        │  scripts/update.sh  (curl + jq + nix-prefetch-url)
+        ▼
+   versions.json  ──builtins.fromJSON──►  flake.nix
+                                              │ platformMap: nix system → {url,hash}
+                                              ▼
+                                        package.nix  (callPackage)
+                                          ├─ omp-bin: fetchurl → $out/bin/omp (dontFixup)
+                                          └─ outer:  patchelf (Linux) | makeWrapper (Darwin)
+        .github/workflows/update.yml: script → build → version+smoke test → commit → release
+```
+
+Two invariants drive every change:
+
+1. **`versions.json` is the only version source.** `flake.nix` reads it at evaluation time; nothing
+   else hardcodes a version. Bumping the package = regenerating that file.
+2. **The binary is a Bun single-file executable.** Its JS bundle is a `.bun` PROGBITS section the
+   runtime finds by reading its own image. Any fixup that rewrites/shrinks it (strip, RPATH
+   shrinking) degrades the app to a bare Bun runtime: `omp --version` prints `1.3.x` and subcommands
+   vanish. Hence `dontStrip = true` and `dontPatchELF = true` in `package.nix`. `patchelf
+   --set-interpreter` is safe because it only shifts bytes.
+
+Per platform: Linux needs the interpreter patched to the Nix store; Darwin gets a `makeWrapper`
+script (the Mach-O binary is left byte-identical). Unsupported systems throw from `platformMap`.
+
+## Key Directories
+
+Flat repo — no `src/`, `lib/`, or tests.
+
+| Path | Purpose |
+|------|---------|
+| `flake.nix` | Single input `nixpkgs` (unstable). `supportedSystems` (4), `forAllSystems = genAttrs`, `platformMap`, `packages.<system>.{default,oh-my-pi}`, `overlays.default` → `pkgs.oh-my-pi` |
+| `package.nix` | `callPackage` args `version`/`url`/`nixHash`; two-stage derivation; Bun-preservation flags; per-OS install phase; `meta` (MIT, `mainProgram = "omp"`) |
+| `versions.json` | `ompVersions.version` + `urls.<os>.<arch>.{url,hash}`. The only file automation mutates |
+| `scripts/update.sh` | Polls the latest upstream release, maps assets, computes SRI hashes, rewrites `versions.json` |
+| `.github/workflows/update.yml` | Scheduled + manual update pipeline |
+| `flake.lock` | Pins `nixpkgs/nixos-unstable` (rev `d2339023`, 2026-05-15). CI never updates it |
+
+Absent: `LICENSE`, `.gitignore`, `checks`, `apps`, `devShells`, `formatter`, lint/format config.
+
+## Development Commands
+
+```bash
+nix build .#oh-my-pi                     # current system
+nix build .#oh-my-pi --system x86_64-darwin   # cross-check another arch (works on Apple Silicon)
+nix run .#oh-my-pi -- --version          # must print e.g. omp/19.8.2, NOT 1.3.x
+nix flake check --all-systems            # evaluate every declared system
+./scripts/update.sh                      # regenerate versions.json from the latest release
+```
+
+`nix flake check` exposes no `checks`, so it only evaluates; it also silently skips systems
+incompatible with the host unless `--all-systems` is passed.
+
+## Code Conventions & Common Patterns
+
+- **Nix:** 2-space indent, `let ... in`, `lib.optional` for conditional deps, plain
+  `callPackage`-style argument sets (no `overrideAttrs` chains). Follow the surrounding style.
+- **Shell:** bash 4+ (uses `declare -A`), `set -euo pipefail`, and
+  `cd "$(dirname "${BASH_SOURCE[0]}")/.."` so the script always runs from the repo root.
+  Dependencies: `curl`, `jq`, `nix` (`nix-prefetch-url`, `nix hash convert`).
+- **Hashes are SRI** (`sha256-...=`): `nix-prefetch-url --type sha256` → `nix hash convert
+  --hash-algo sha256 --to sri`. `fetchurl` consumes them directly.
+- **Version comparison is exact string equality** on the tag with a leading `v` stripped — no
+  semver logic, no range checks.
+- **Error handling in the update path:** missing upstream assets exit **3** ("not published yet",
+  CI treats it as retry); every other non-zero exit is a real failure and goes red.
+- **No partial updates:** all four assets are resolved and hashed before `versions.json` is written,
+  so a missing asset exits (code 3) with the manifest untouched. The write goes to a
+  `mktemp ./versions.json.tmp.XXXXXX` file in the same directory and is `chmod 644`'d then `mv`'d
+  into place, so an interrupted or failing `jq` cannot truncate the real manifest and a stale
+  file/symlink at the temp name cannot be reopened; the `trap ... EXIT` removes it.
+- **`platformMap` is the contract:** `x86_64-linux | aarch64-linux | x86_64-darwin |
+  aarch64-darwin` → `urls.{linux,darwin}.{x86_64,aarch64}`.
+
+### Adding a platform or renaming an asset
+
+Five places must stay in lockstep or evaluation/build breaks:
+
+1. `ASSET_MAP` in `scripts/update.sh` (asset basename → JSON key)
+2. The explicit `jq --arg` projection at the end of `scripts/update.sh`
+3. `versions.json` schema
+4. `supportedSystems` + `platformMap` in `flake.nix`
+5. The platform table in `README.md`
+
+## Important Files
+
+- `flake.nix` — entry point; evaluation-time contract with `versions.json`.
+- `package.nix` — the only build logic. Keep the comments above `dontStrip`/`dontPatchELF` accurate;
+  they explain the primary regression mode.
+- `scripts/update.sh` — the whole update algorithm; exit code 3 has a matching handler in
+  `.github/workflows/update.yml`.
+- `.github/workflows/update.yml` — cron `17 */2 * * *` plus `workflow_dispatch`; `concurrency:
+  {group: update, cancel-in-progress: false}`; `permissions.contents: write`; `ubuntu-latest`;
+  `actions/checkout@v4`, `cachix/install-nix-action@v31`.
+- `versions.json`, `flake.lock` — generated/pinned state; edit only via the script or `nix flake
+  update`.
+
+## Runtime/Tooling Preferences
+
+- **Nix is the sole build system** (flakes enabled). There is no formatter, devshell, linter, or
+  pre-commit config — do not add one incidentally.
+- `nixpkgs` follows `nixos-unstable`; `flake.lock` pins the resolved revision. Only
+  `versions.json` is committed by CI.
+- CI runs on `ubuntu-latest`, so **only `x86_64-linux` is ever built in CI**. `aarch64-linux` and
+  both Darwin systems are verified only by consumers — build them locally before claiming a
+  cross-platform change works.
+- Automation commit message: `oh-my-pi: update to <version>` (single line, no scope, no emoji).
+
+## Testing & QA
+
+No test suite. Verification is runtime-only, in `.github/workflows/update.yml` after `nix build`:
+
+1. `./result/bin/omp --version` must contain the version from `versions.json` (a Bun version means
+   the `.bun` section was stripped) — this is the gate that catches `dontStrip`/`dontPatchELF`
+   regressions.
+2. `./result/bin/omp --smoke-test` must exit 0 (upstream-provided flag; semantics live in the
+   binary, not in this repo).
+
+Manual equivalent:
+
+```bash
+nix build .#oh-my-pi --print-build-logs
+./result/bin/omp --version && ./result/bin/omp --smoke-test
+```
+
+Gaps to keep in mind: CI never exercises `aarch64-linux` or Darwin; the only runtime assertions are
+the version string plus `--smoke-test`, so deeper subcommand behavior can regress green; and a
+malformed `versions.json` surfaces only as a build/eval failure. After changing the update path,
+confirm `versions.json` still regenerates and `nix build` still evaluates — a wrong hash fails at
+fetch time.
