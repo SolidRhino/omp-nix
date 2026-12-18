@@ -54,6 +54,13 @@ for asset_name in "${!ASSET_MAP[@]}"; do
   echo "  ${asset_name}: ${SRI_HASH}"
 done
 
+# Write to a temp file and rename so an interrupted run cannot truncate the
+# manifest: `> versions.json` would empty it before jq even starts. mktemp also
+# avoids reopening a stale file or symlink left behind by an earlier run, and
+# creates it O_EXCL; the chmod restores the repo's 0644 mode after the rename.
+manifest_tmp=$(mktemp ./versions.json.tmp.XXXXXX)
+trap 'rm -f "${manifest_tmp}"' EXIT
+
 jq -n \
   --arg version "$VERSION" \
   --arg linux_x64_url "${URLS[linux.x86_64]}" \
@@ -78,6 +85,9 @@ jq -n \
         }
       }
     }
-  }' > versions.json
+  }' > "${manifest_tmp}"
+
+chmod 644 "${manifest_tmp}"
+mv "${manifest_tmp}" versions.json
 
 echo "Updated versions.json to ${VERSION}"
