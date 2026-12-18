@@ -1,26 +1,76 @@
-name: Auto Update
+name: CI
 
 on:
   schedule:
     # Upstream publishes several releases per day; poll every two hours.
     - cron: '17 */2 * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
 
 concurrency:
-  group: update
+  group: ci-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  UPSTREAM: can1357/oh-my-pi
+
 jobs:
-  update:
-    runs-on: ubuntu-latest
+  # Human pushes and PRs: build the pinned version on every declared system.
+  # Note: pushes made with GITHUB_TOKEN do not trigger workflows, so automation
+  # updates are verified by the `build-check` matrix inside the update run.
+  verify:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    name: verify ${{ matrix.system }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, system: x86_64-linux }
+          - { os: ubuntu-24.04-arm, system: aarch64-linux }
+          - { os: macos-latest, system: aarch64-darwin }
+          - { os: macos-15-intel, system: x86_64-darwin }
     steps:
       - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Build and smoke test
+        run: |
+          set -euo pipefail
+          nix build .#oh-my-pi --print-build-logs
+          want=$(jq -r '.ompVersions.version' versions.json)
+          got=$(./result/bin/omp --version)
+          echo "binary reports: $got"
+          # Compare the exact suffix after "omp/": a substring test would accept
+          # 19.8.20 or 21.9.8.2 for an expected 19.8.2.
+          reported=${got##*/}
+          if [[ "$reported" != "$want" ]]; then
+            echo "::error::expected omp $want, got '$got' (a Bun version here means the .bun section was stripped)"
+            exit 1
+          fi
+          ./result/bin/omp --smoke-test
 
-      - name: Install Nix
-        uses: cachix/install-nix-action@v31
-
+  update:
+    # Only the default branch may publish; a dispatch on a feature branch must
+    # not write versions.json or create releases.
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      needs_update: ${{ steps.update.outputs.needs_update }}
+      version: ${{ steps.update.outputs.new_version }}
+      release_url: ${{ steps.update.outputs.release_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
 
@@ -44,36 +94,86 @@ jobs:
           fi
 
           if git diff --quiet versions.json; then
-            echo "needs_update=false" >> $GITHUB_OUTPUT
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
           else
-            echo "needs_update=true" >> $GITHUB_OUTPUT
-            NEW_VERSION=$(jq -r '.ompVersions.version' versions.json)
-            echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+            echo "new_version=$(jq -r '.ompVersions.version' versions.json)" >> "$GITHUB_OUTPUT"
           fi
 
-      # A broken .bun section still builds; only the runtime reveals it.
-      - name: Build and smoke test (on update)
-        if: steps.update.outputs.needs_update == 'true'
+      # The matrix below needs the regenerated manifest; hand it over explicitly.
+      - if: steps.update.outputs.needs_update == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: versions-manifest
+          path: versions.json
+          retention-days: 1
+
+  # Nothing is pushed until every declared system builds and passes the runtime
+  # gates. A green x86_64-linux build says nothing about the Darwin wrapper or
+  # the aarch64-linux interpreter patch.
+  build-check:
+    needs: update
+    if: needs.update.outputs.needs_update == 'true'
+    name: check ${{ matrix.system }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, system: x86_64-linux }
+          - { os: ubuntu-24.04-arm, system: aarch64-linux }
+          - { os: macos-latest, system: aarch64-darwin }
+          - { os: macos-15-intel, system: x86_64-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/download-artifact@v4
+        with:
+          name: versions-manifest
+          path: .
+      - name: Build and smoke test
         run: |
+          set -euo pipefail
+          want=$(jq -r '.ompVersions.version' versions.json)
+          echo "verifying oh-my-pi $want on ${{ matrix.system }}"
           nix build .#oh-my-pi --print-build-logs
-          want="${{ steps.update.outputs.new_version }}"
           got=$(./result/bin/omp --version)
           echo "binary reports: $got"
-          case "$got" in
-            *"$want"*) ;;
-            *)
-              echo "::error::expected omp $want, got '$got' (a Bun version here means the .bun section was stripped)"
-              exit 1
-              ;;
-          esac
+          # Compare the exact suffix after "omp/": a substring test would accept
+          # 19.8.20 or 21.9.8.2 for an expected 19.8.2.
+          reported=${got##*/}
+          if [[ "$reported" != "$want" ]]; then
+            echo "::error::expected omp $want, got '$got' (a Bun version here means the .bun section was stripped)"
+            exit 1
+          fi
           ./result/bin/omp --smoke-test
 
-      - name: Commit and push (on update)
-        if: steps.update.outputs.needs_update == 'true'
+  publish:
+    needs: [update, build-check]
+    if: needs.update.outputs.needs_update == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Same base the update/build-check jobs ran on. If main moved meanwhile,
+      # the push below is rejected rather than merged onto a tree nobody built.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: versions-manifest
+          path: .
+
+      - name: Commit and push
+        id: push
         env:
-          # Via env, not inline: both values come from upstream.
-          VERSION: ${{ steps.update.outputs.new_version }}
-          CHANGELOG_URL: ${{ steps.update.outputs.release_url }}
+          VERSION: ${{ needs.update.outputs.version }}
+          CHANGELOG_URL: ${{ needs.update.outputs.release_url }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -82,14 +182,55 @@ jobs:
           git commit \
             -m "⬆️ chore(deps): update oh-my-pi to ${VERSION}" \
             -m "Upstream changelog: ${CHANGELOG_URL}"
-          git pull --rebase
-          git push
+          # Deliberately no --rebase: if main moved during the matrix run, a
+          # rebase would push a tree the four jobs never built. Fail here and let
+          # the next scheduled run redo the update from the new base.
+          git push origin HEAD:main
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Create Release (on update)
-        if: steps.update.outputs.needs_update == 'true'
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.update.outputs.version }}
+          SHA: ${{ steps.push.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh release create "v${VERSION}" --target "${SHA}" \
+            --title "oh-my-pi ${VERSION}" \
+            --notes "Upstream release: https://github.com/${UPSTREAM}/releases/tag/v${VERSION}"
+
+  # Repairs the one failure the job graph cannot: a pushed pin whose release was
+  # never created. Reads origin/main, never the working tree, so a build or push
+  # failure can never publish a version that is not on main.
+  reconcile-release:
+    needs: [update, publish]
+    if: >-
+      always()
+      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Ensure release exists for the pushed pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${{ steps.update.outputs.new_version }}" \
-            --title "oh-my-pi ${{ steps.update.outputs.new_version }}" \
-            --generate-notes
+          set -euo pipefail
+          git fetch --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          sha=$(git rev-parse origin/main)
+          version=$(git show origin/main:versions.json | jq -r '.ompVersions.version')
+          echo "origin/main is ${sha} with oh-my-pi ${version}"
+          if gh release view "v${version}" >/dev/null 2>&1; then
+            echo "release v${version} already exists"
+            exit 0
+          fi
+          echo "::notice::creating missing release v${version} at ${sha}"
+          gh release create "v${version}" --target "${sha}" \
+            --title "oh-my-pi ${version}" \
+            --notes "Upstream release: https://github.com/${UPSTREAM}/releases/tag/v${version}"

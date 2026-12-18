@@ -105,9 +105,15 @@ Five places must stay in lockstep or evaluation/build breaks:
   they explain the primary regression mode.
 - `scripts/update.sh` — the whole update algorithm; exit code 3 has a matching handler in
   `.github/workflows/update.yml`.
-- `.github/workflows/update.yml` — cron `17 */2 * * *` plus `workflow_dispatch`; `concurrency:
-  {group: update, cancel-in-progress: false}`; `permissions.contents: write`; `ubuntu-latest`;
-  `actions/checkout@v4`, `cachix/install-nix-action@v31`.
+- `.github/workflows/update.yml` — five jobs: `verify` (push/PR matrix), `update` (schedule/dispatch:
+  runs the script, uploads `versions.json` as an artifact), `build-check` (matrix over all four
+  systems against that artifact), `publish` (push + release, only if every system passed), and
+  `reconcile-release` (`if: always()`, recreates a missing release from `origin/main`). Only
+  `refs/heads/main` may run the three write jobs. `publish` checks out `github.sha` and pushes with
+  `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved during the matrix
+  the push fails instead of publishing a tree nobody built. Cron `17 */2 * * *`;
+  `concurrency: {group: ci-<ref>, cancel-in-progress: false}`; `actions/checkout@v4`,
+  `cachix/install-nix-action@v31`.
 - `versions.json`, `flake.lock` — generated/pinned state; edit only via the script or `nix flake
   update`.
 
@@ -117,9 +123,11 @@ Five places must stay in lockstep or evaluation/build breaks:
   pre-commit config — do not add one incidentally.
 - `nixpkgs` follows `nixos-unstable`; `flake.lock` pins the resolved revision. Only
   `versions.json` is committed by CI.
-- CI runs on `ubuntu-latest`, so **only `x86_64-linux` is ever built in CI**. `aarch64-linux` and
-  both Darwin systems are verified only by consumers — build them locally before claiming a
-  cross-platform change works.
+- CI builds all four systems on pushes/PRs and before any automation push:
+  `ubuntu-latest` (x86_64-linux), `ubuntu-24.04-arm` (aarch64-linux), `macos-latest`
+  (aarch64-darwin), `macos-15-intel` (x86_64-darwin). Pushes made by `GITHUB_TOKEN` do not trigger
+  workflows, which is why the update flow runs its matrix as `build-check` inside the same run.
+  Local builds remain the fastest way to check a platform before pushing.
 - Automation commit format (opencommit style, emoji first): subject
   `⬆️ chore(deps): update oh-my-pi to <version>`, body `Upstream changelog: <url>`.
   Upstream has no `CHANGELOG.md`; the release notes are the changelog.
@@ -131,9 +139,10 @@ Five places must stay in lockstep or evaluation/build breaks:
 
 No test suite. Verification is runtime-only, in `.github/workflows/update.yml` after `nix build`:
 
-1. `./result/bin/omp --version` must contain the version from `versions.json` (a Bun version means
-   the `.bun` section was stripped) — this is the gate that catches `dontStrip`/`dontPatchELF`
-   regressions.
+1. `./result/bin/omp --version` must report exactly the version from `versions.json` — the check
+   strips everything before the last `/` and compares for equality, so `19.8.20` cannot satisfy
+   `19.8.2`. A Bun version here means the `.bun` section was stripped, which catches
+   `dontStrip`/`dontPatchELF` regressions.
 2. `./result/bin/omp --smoke-test` must exit 0 (upstream-provided flag; semantics live in the
    binary, not in this repo).
 
@@ -144,7 +153,7 @@ nix build .#oh-my-pi --print-build-logs
 ./result/bin/omp --version && ./result/bin/omp --smoke-test
 ```
 
-Gaps to keep in mind: CI never exercises `aarch64-linux` or Darwin; the only runtime assertions are
+Gaps to keep in mind: every declared system is now built in CI, but the only runtime assertions are
 the version string plus `--smoke-test`, so deeper subcommand behavior can regress green; and a
 malformed `versions.json` surfaces only as a build/eval failure. After changing the update path,
 confirm `versions.json` still regenerates and `nix build` still evaluates — a wrong hash fails at
