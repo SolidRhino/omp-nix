@@ -70,11 +70,18 @@ jobs:
 
       - name: Commit and push (on update)
         if: steps.update.outputs.needs_update == 'true'
+        env:
+          # Via env, not inline: both values come from upstream.
+          VERSION: ${{ steps.update.outputs.new_version }}
+          CHANGELOG_URL: ${{ steps.update.outputs.release_url }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add versions.json
-          git commit -m "oh-my-pi: update to ${{ steps.update.outputs.new_version }}"
+          git commit \
+            -m "⬆️ chore(deps): update oh-my-pi to ${VERSION}" \
+            -m "Upstream changelog: ${CHANGELOG_URL}"
           git pull --rebase
           git push
 

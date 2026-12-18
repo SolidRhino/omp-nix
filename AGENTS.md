@@ -120,7 +120,12 @@ Five places must stay in lockstep or evaluation/build breaks:
 - CI runs on `ubuntu-latest`, so **only `x86_64-linux` is ever built in CI**. `aarch64-linux` and
   both Darwin systems are verified only by consumers — build them locally before claiming a
   cross-platform change works.
-- Automation commit message: `oh-my-pi: update to <version>` (single line, no scope, no emoji).
+- Automation commit format (opencommit style, emoji first): subject
+  `⬆️ chore(deps): update oh-my-pi to <version>`, body `Upstream changelog: <url>`.
+  Upstream has no `CHANGELOG.md`; the release notes are the changelog.
+  The URL is passed through from the release API's `html_url` (written by
+  `scripts/update.sh` to `$GITHUB_OUTPUT` as `release_url`), never rebuilt from
+  the version, because upstream tags appear both as `v19.8.2` and `19.8.2`.
 
 ## Testing & QA
 

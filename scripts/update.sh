@@ -12,6 +12,13 @@ RELEASE_JSON=$(curl -fsSL "${API_URL}")
 TAG=$(echo "${RELEASE_JSON}" | jq -r '.tag_name')
 VERSION="${TAG#v}"
 
+# Upstream tags are inconsistently prefixed, so never rebuild the URL from
+# VERSION. Prefer the API's own html_url and fall back to the exact tag.
+RELEASE_URL=$(echo "${RELEASE_JSON}" | jq -r '.html_url // empty')
+if [[ -z "$RELEASE_URL" ]]; then
+  RELEASE_URL="https://github.com/${REPO}/releases/tag/${TAG}"
+fi
+
 if [[ -f versions.json ]]; then
   CURRENT_VERSION=$(jq -r '.ompVersions.version' versions.json)
 else
@@ -91,3 +98,8 @@ chmod 644 "${manifest_tmp}"
 mv "${manifest_tmp}" versions.json
 
 echo "Updated versions.json to ${VERSION}"
+
+# CI consumes this to link the changelog from the update commit.
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "release_url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
+fi
