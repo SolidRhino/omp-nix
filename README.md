@@ -2,7 +2,7 @@
 
 Nix flake for [Oh My Pi](https://github.com/can1357/oh-my-pi) — a coding agent with the IDE wired in.
 
-Automatically tracks the latest release and updates binaries daily via CI.
+Automatically tracks the latest release, polling upstream every two hours via CI.
 
 ## Usage
 
@@ -56,12 +56,12 @@ nix profile install github:SolidRhino/omp-nix
 
 ## Auto-updates
 
-A GitHub Actions workflow runs daily (and on manual trigger) to check for new releases. When a new version is found, it:
+A GitHub Actions workflow runs every two hours (and on manual trigger) to check for new releases. When a new version is found, it:
 
-1. Fetches the latest release assets
+1. Fetches the latest release assets (skipping the run if upstream has not uploaded them yet)
 2. Computes Nix hashes for each platform
 3. Updates `versions.json`
-4. Verifies the build succeeds
+4. Builds and smoke-tests the binary (`omp --version` must report the new version, then `omp --smoke-test`)
 5. Commits the update and creates a GitHub Release
 
 ## Manual update
