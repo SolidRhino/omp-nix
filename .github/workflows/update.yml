@@ -5,6 +5,11 @@ on:
     # Upstream publishes several releases per day; poll every two hours.
     - cron: '17 */2 * * *'
   workflow_dispatch:
+    inputs:
+      retry:
+        description: 'Internal retry counter set by retry-capacity; leave empty'
+        required: false
+        default: ''
   push:
     branches: [main]
   pull_request:
@@ -198,6 +203,70 @@ jobs:
           gh release create "v${VERSION}" --target "${SHA}" \
             --title "oh-my-pi ${VERSION}" \
             --notes "Upstream release: https://github.com/${UPSTREAM}/releases/tag/v${VERSION}"
+
+  # A runner that is never acquired reports `cancelled` with zero steps, which
+  # looks identical to a build break to the job graph: publish is skipped and the
+  # update waits a full schedule cycle. Re-dispatch only in that case, capped, so
+  # a real build failure is never retried and capacity trouble self-heals in
+  # minutes instead of two hours.
+  retry-capacity:
+    needs: [update, build-check]
+    # Explicit results: a cancelled runner does not reliably satisfy failure().
+    if: >-
+      always()
+      && needs.update.outputs.needs_update == 'true'
+      && (needs.build-check.result == 'failure' || needs.build-check.result == 'cancelled')
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Re-dispatch when no runner was ever acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY: ${{ github.event.inputs.retry }}
+        run: |
+          set -euo pipefail
+
+          # Dispatch input, so validate before it reaches arithmetic expansion.
+          if [[ -n "${RETRY}" && ! "${RETRY}" =~ ^[0-9]+$ ]]; then
+            echo "::error::retry input must be a non-negative integer, got '${RETRY}'"
+            exit 1
+          fi
+
+          jobs=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --paginate)
+
+          # A hosted runner that is never acquired is cancelled, has no runner id
+          # and never runs a step. Anything else is a real failure.
+          bad=$(jq '[.jobs[]
+            | select(.conclusion == "failure" or .conclusion == "cancelled")
+            | select(.conclusion != "cancelled" or .runner_id != 0 or (.steps | length) != 0)]
+            | length' <<<"$jobs")
+          shortfall=$(jq '[.jobs[]
+            | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)]
+            | length' <<<"$jobs")
+          echo "real_failures=${bad} capacity_shortfall=${shortfall}"
+
+          if [[ "${bad}" -gt 0 ]]; then
+            echo "::error::${bad} job(s) acquired a runner or reported failure; not retrying"
+            exit 1
+          fi
+          if [[ "${shortfall}" -eq 0 ]]; then
+            echo "::error::no job reported a capacity shortfall; nothing to retry"
+            exit 1
+          fi
+
+          next=$(( ${RETRY:-0} + 1 ))
+          if [[ "${next}" -gt 3 ]]; then
+            echo "::error::still no runner after ${RETRY} retries; deferring to the next schedule"
+            exit 1
+          fi
+
+          echo "::notice::runner capacity shortfall; re-dispatching (retry ${next}/3)"
+          gh workflow run update.yml --ref main -f "retry=${next}"
 
   # Repairs the one failure the job graph cannot: a pushed pin whose release was
   # never created. Reads origin/main, never the working tree, so a build or push

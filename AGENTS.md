@@ -105,15 +105,15 @@ Five places must stay in lockstep or evaluation/build breaks:
   they explain the primary regression mode.
 - `scripts/update.sh` — the whole update algorithm; exit code 3 has a matching handler in
   `.github/workflows/update.yml`.
-- `.github/workflows/update.yml` — five jobs: `verify` (push/PR matrix), `update` (schedule/dispatch:
+- `.github/workflows/update.yml` — six jobs: `verify` (push/PR matrix), `update` (schedule/dispatch:
   runs the script, uploads `versions.json` as an artifact), `build-check` (matrix over all four
-  systems against that artifact), `publish` (push + release, only if every system passed), and
-  `reconcile-release` (`if: always()`, recreates a missing release from `origin/main`). Only
-  `refs/heads/main` may run the three write jobs. `publish` checks out `github.sha` and pushes with
-  `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved during the matrix
-  the push fails instead of publishing a tree nobody built. Cron `17 */2 * * *`;
-  `concurrency: {group: ci-<ref>, cancel-in-progress: false}`; `actions/checkout@v4`,
-  `cachix/install-nix-action@v31`.
+  systems against that artifact), `publish` (push + release, only if every system passed),
+  `retry-capacity`, and `reconcile-release` (`if: always()`, recreates a missing release from
+  `origin/main`). Only `refs/heads/main` may run the write jobs. `publish` checks out `github.sha`
+  and pushes with `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved
+  during the matrix the push fails instead of publishing a tree nobody built. Cron
+  `17 */2 * * *`; `concurrency: {group: ci-<ref>, cancel-in-progress: false}`;
+  `actions/checkout@v4`, `cachix/install-nix-action@v31`.
 - `versions.json`, `flake.lock` — generated/pinned state; edit only via the script or `nix flake
   update`.
 
@@ -152,6 +152,19 @@ Manual equivalent:
 nix build .#oh-my-pi --print-build-logs
 ./result/bin/omp --version && ./result/bin/omp --smoke-test
 ```
+
+### Runner-capacity failures
+
+A hosted runner that is never acquired reports `cancelled` with **zero steps** and `runner_id: 0`
+(e.g. `macos-latest` arm64 under load). Because `publish` needs `build-check`, that blocks the
+release the same way a real build break does. `retry-capacity` separates the two: it reads the run's
+jobs and re-dispatches `workflow_dispatch` with `-f retry=<n>` only when no job reports a real
+failure and at least one job matches the full shortfall signature — `conclusion: cancelled`,
+`runner_id == 0`, **and** zero steps. A `cancelled` job that had a runner, or any `failure`, is
+treated as a real break and is never retried. The cap is 3, and `retry` is validated as digits
+before it reaches arithmetic expansion. `workflow_dispatch` is the one event `GITHUB_TOKEN` may
+trigger; whether the bot token with `actions: write` can actually dispatch is only proven by a live
+retry, not by a local `gh` call (which uses your own credentials).
 
 Gaps to keep in mind: every declared system is now built in CI, but the only runtime assertions are
 the version string plus `--smoke-test`, so deeper subcommand behavior can regress green; and a
