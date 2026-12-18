@@ -64,8 +64,9 @@ A GitHub Actions workflow runs every two hours (and on manual trigger) to check 
 4. Builds and smoke-tests all four platforms (`omp --version` must report the new version, then `omp --smoke-test`)
 5. Commits the update and creates a GitHub Release
 
-Every push and pull request also builds all four platforms, and a scheduled job recreates the
-GitHub Release if a run pushed `versions.json` but failed before publishing it.
+Every push and pull request also builds the pinned version (macOS arm64 excepted while its runners
+are unreliable), and a scheduled job recreates the GitHub Release if a run pushed `versions.json`
+but failed before publishing it.
 
 ## Manual update
 

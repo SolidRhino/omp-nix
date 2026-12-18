@@ -123,11 +123,13 @@ Five places must stay in lockstep or evaluation/build breaks:
   pre-commit config — do not add one incidentally.
 - `nixpkgs` follows `nixos-unstable`; `flake.lock` pins the resolved revision. Only
   `versions.json` is committed by CI.
-- CI builds all four systems on pushes/PRs and before any automation push:
-  `ubuntu-latest` (x86_64-linux), `ubuntu-24.04-arm` (aarch64-linux), `macos-latest`
-  (aarch64-darwin), `macos-15-intel` (x86_64-darwin). Pushes made by `GITHUB_TOKEN` do not trigger
-  workflows, which is why the update flow runs its matrix as `build-check` inside the same run.
-  Local builds remain the fastest way to check a platform before pushing.
+- CI builds `ubuntu-latest` (x86_64-linux), `ubuntu-24.04-arm` (aarch64-linux), `macos-latest`
+  (aarch64-darwin) and `macos-15-intel` (x86_64-darwin) before any automation push (`build-check`).
+  The push/PR `verify` matrix currently omits **aarch64-darwin** because `macos-latest` arm64
+  repeatedly never received a runner; it must be re-added once that is reliable. Pushes made by
+  `GITHUB_TOKEN` do not trigger workflows, which is why the update flow runs its matrix as
+  `build-check` inside the same run. Local builds remain the fastest way to check a platform before
+  pushing.
 - Automation commit format (opencommit style, emoji first): subject
   `⬆️ chore(deps): update oh-my-pi to <version>`, body `Upstream changelog: <url>`.
   Upstream has no `CHANGELOG.md`; the release notes are the changelog.
@@ -166,8 +168,10 @@ before it reaches arithmetic expansion. `workflow_dispatch` is the one event `GI
 trigger; whether the bot token with `actions: write` can actually dispatch is only proven by a live
 retry, not by a local `gh` call (which uses your own credentials).
 
-Gaps to keep in mind: every declared system is now built in CI, but the only runtime assertions are
-the version string plus `--smoke-test`, so deeper subcommand behavior can regress green; and a
-malformed `versions.json` surfaces only as a build/eval failure. After changing the update path,
-confirm `versions.json` still regenerates and `nix build` still evaluates — a wrong hash fails at
+Gaps to keep in mind: release verification builds every declared system, but the push/PR `verify`
+matrix skips aarch64-darwin for now, so a Darwin-arm regression only shows up on the update path.
+The only runtime assertions are the version string plus `--smoke-test`, so deeper subcommand
+behavior can regress green; and a malformed `versions.json` surfaces only as a build/eval failure.
+After changing the update path, confirm `versions.json` still regenerates and `nix build` still
+evaluates — a wrong hash fails at
 fetch time.
