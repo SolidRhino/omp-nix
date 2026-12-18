@@ -1,0 +1,10 @@
+# Nix build output (symlink created by `nix build`)
+/result
+/result-*
+
+# Temp manifest written by scripts/update.sh before the atomic rename
+versions.json.tmp.*
+
+# Checkout-scoped omp config (e.g. .omp/mcp.json MCP servers). Optional tooling
+# that a contributor may not want, and it pins tool refs that would drift.
+.omp/
