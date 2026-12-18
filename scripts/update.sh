@@ -38,8 +38,10 @@ declare -A HASHES
 for asset_name in "${!ASSET_MAP[@]}"; do
   url=$(echo "${RELEASE_JSON}" | jq -r ".assets[] | select(.name == \"${asset_name}\") | .browser_download_url")
   if [[ -z "$url" ]]; then
-    echo "ERROR: Asset ${asset_name} not found in release" >&2
-    exit 1
+    # Upstream creates the release before uploading assets. Exit 3 tells CI to
+    # skip this run and retry later instead of going red.
+    echo "Asset ${asset_name} not published yet in ${TAG}" >&2
+    exit 3
   fi
 
   echo "Computing hash for ${asset_name}..."
