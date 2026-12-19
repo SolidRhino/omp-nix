@@ -47,6 +47,68 @@ nix profile install github:SolidRhino/omp-nix
 }
 ```
 
+### NixOS module
+
+```nix
+{
+  inputs.omp-nix.url = "github:SolidRhino/omp-nix";
+
+  outputs = { nixpkgs, omp-nix, ... }@inputs: {
+    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
+      modules = [
+        omp-nix.nixosModules.default
+        { programs.omp.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+`programs.omp.package` overrides the binary; it defaults to this flake's prebuilt one.
+
+### Home Manager module
+
+```nix
+# flake.nix
+{
+  inputs.omp-nix.url = "github:SolidRhino/omp-nix";
+
+  outputs = { nixpkgs, home-manager, omp-nix, ... }@inputs: {
+    homeConfigurations.me = home-manager.lib.homeManagerConfiguration {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      extraSpecialArgs = { inherit inputs; };
+      modules = [
+        omp-nix.homeManagerModules.default
+        {
+          programs.omp = {
+            enable = true;
+            # Written to ~/.omp/agent/config.yml on every activation, as a
+            # writable copy (omp locks and rewrites that file at runtime).
+            settings.startup.quiet = true;
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+Importing the module from a separate file instead requires `inputs` in scope, i.e. the flake
+passing `extraSpecialArgs = { inherit inputs; }` (or `specialArgs`) to the module system:
+
+```nix
+# home.nix
+{ inputs, ... }:
+{
+  imports = [ inputs.omp-nix.homeManagerModules.default ];
+  programs.omp.enable = true;
+}
+```
+
+Both modules export the same `programs.omp` options as upstream's flake, so you can switch between
+`omp-nix` and `can1357/oh-my-pi` by changing only the input. Never import both at once: the
+duplicate option definitions are an evaluation error.
+
 ## Supported platforms
 
 | Platform | Arch |

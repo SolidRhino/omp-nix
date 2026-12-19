@@ -41,18 +41,20 @@ script (the Mach-O binary is left byte-identical). Unsupported systems throw fro
 
 ## Key Directories
 
-Flat repo — no `src/`, `lib/`, or tests.
+Repo root is flat; `modules/` holds the two option modules. No `src/`, `lib/`, or tests.
 
 | Path | Purpose |
 |------|---------|
-| `flake.nix` | Single input `nixpkgs` (unstable). `supportedSystems` (4), `forAllSystems = genAttrs`, `platformMap`, `packages.<system>.{default,oh-my-pi}`, `overlays.default` → `pkgs.oh-my-pi` |
+| `flake.nix` | Single input `nixpkgs` (unstable). `supportedSystems` (4), `forAllSystems = genAttrs`, `platformMap`, `packages.<system>.{default,oh-my-pi}`, `overlays.default` → `pkgs.oh-my-pi`, `homeManagerModules.default`/`.omp`, `nixosModules.default`/`.omp`, `checks.<system>.module-evaluates` |
+| `modules/home-manager.nix` | `programs.omp.{enable,package,settings}`; writes `~/.omp/agent/config.yml` as a writable copy via `home.activation` (a store symlink breaks omp's flock/rewrite) |
+| `modules/nixos.nix` | `programs.omp.{enable,package}` → `environment.systemPackages`. No `settings`: config is per user |
 | `package.nix` | `callPackage` args `version`/`url`/`nixHash`; two-stage derivation; Bun-preservation flags; per-OS install phase; `meta` (MIT, `mainProgram = "omp"`) |
 | `versions.json` | `ompVersions.version` + `urls.<os>.<arch>.{url,hash}`. The only file automation mutates |
 | `scripts/update.sh` | Polls the latest upstream release, maps assets, computes SRI hashes, rewrites `versions.json` |
 | `.github/workflows/update.yml` | Scheduled + manual update pipeline |
 | `flake.lock` | Pins `nixpkgs/nixos-unstable` (rev `d2339023`, 2026-05-15). CI never updates it |
 
-Absent: `LICENSE`, `.gitignore`, `checks`, `apps`, `devShells`, `formatter`, lint/format config.
+Absent: `LICENSE`, `apps`, `devShells`, `formatter`, lint/format config.
 
 ## Development Commands
 
@@ -64,8 +66,11 @@ nix flake check --all-systems            # evaluate every declared system
 ./scripts/update.sh                      # regenerate versions.json from the latest release
 ```
 
-`nix flake check` exposes no `checks`, so it only evaluates; it also silently skips systems
-incompatible with the host unless `--all-systems` is passed.
+`nix flake check` evaluates (and, without `--no-build`, builds) `checks.<system>.module-evaluates`
+per system; it also silently skips systems incompatible with the host unless `--all-systems` is
+passed. The check stubs `home.packages` / `home.activation` / `environment.systemPackages` and runs
+bare `lib.evalModules`, so it proves both modules evaluate without home-manager or the NixOS module
+tree in scope, and that the rendered YAML file is not forced (which `--all-systems` cannot build).
 
 ## Code Conventions & Common Patterns
 

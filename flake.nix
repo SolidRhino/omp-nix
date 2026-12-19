@@ -55,10 +55,11 @@
           };
         };
 
-      # The module is only worth shipping if it still evaluates without
-      # home-manager in scope: downstream hosts import it through
-      # `homeManagerModules.default`, and a bare `lib.evalModules` proves it does
-      # not secretly reach for HM's extended lib or any other flake input.
+      # The modules are only worth shipping if they still evaluate without
+      # home-manager in scope: downstream hosts import them through
+      # `homeManagerModules.default` / `nixosModules.default`, and a bare
+      # `lib.evalModules` proves they do not secretly reach for HM's extended
+      # lib, NixOS's module tree, or any other flake input.
       checks = forAllSystems (
         system:
         let
@@ -89,12 +90,28 @@
           configPath = pkgs.lib.findFirst (token: pkgs.lib.hasSuffix "-omp-config.yml" token) null (
             pkgs.lib.splitString " " activation.data
           );
+
+          nixosEvaluated = pkgs.lib.evalModules {
+            specialArgs = { inherit pkgs; };
+            modules = [
+              {
+                options.environment.systemPackages = pkgs.lib.mkOption {
+                  type = pkgs.lib.types.listOf pkgs.lib.types.package;
+                  default = [ ];
+                };
+              }
+              self.nixosModules.default
+              { programs.omp.enable = true; }
+            ];
+          };
         in
         {
           module-evaluates =
             assert builtins.elem self.packages.${system}.default evaluated.config.home.packages;
             assert configPath != null;
             assert pkgs.lib.elem "writeBoundary" activation.after;
+            assert builtins.elem self.packages.${system}.default
+              nixosEvaluated.config.environment.systemPackages;
             # The rendered file is deliberately not read here: that would force
             # `pkgs.formats.yaml` to build for every system, which --all-systems
             # cannot do cross-platform. Quoting of enum-like strings is the
@@ -109,5 +126,11 @@
       # this flake's binary instead of a source build.
       homeManagerModules.default = import ./modules/home-manager.nix { inherit self; };
       homeManagerModules.omp = self.homeManagerModules.default;
+
+      # Same shape as upstream's. Never import this and an upstream omp module
+      # into one configuration: both define `programs.omp`, and the collision is
+      # a hard evaluation error.
+      nixosModules.default = import ./modules/nixos.nix { inherit self; };
+      nixosModules.omp = self.nixosModules.default;
     };
 }
