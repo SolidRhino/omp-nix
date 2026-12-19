@@ -47,7 +47,7 @@ jobs:
           # Re-add: - { os: macos-latest, system: aarch64-darwin }
           - { os: macos-15-intel, system: x86_64-darwin }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
       - name: Build and smoke test
         run: |
@@ -80,7 +80,7 @@ jobs:
       version: ${{ steps.update.outputs.new_version }}
       release_url: ${{ steps.update.outputs.release_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
@@ -113,7 +113,7 @@ jobs:
 
       # The matrix below needs the regenerated manifest; hand it over explicitly.
       - if: steps.update.outputs.needs_update == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: versions-manifest
           path: versions.json
@@ -139,9 +139,9 @@ jobs:
           - { os: macos-latest, system: aarch64-darwin }
           - { os: macos-15-intel, system: x86_64-darwin }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: versions-manifest
           path: .
@@ -172,10 +172,10 @@ jobs:
     steps:
       # Same base the update/build-check jobs ran on. If main moved meanwhile,
       # the push below is rejected rather than merged onto a tree nobody built.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: versions-manifest
           path: .
@@ -288,7 +288,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
