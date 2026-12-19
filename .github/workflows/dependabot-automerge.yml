@@ -1,0 +1,88 @@
+# Squash-merges Dependabot PRs once the verify matrix is green.
+#
+# Deliberately no branch protection / ruleset with required status checks: a
+# ruleset's required_status_checks blocks direct pushes, and the update pipeline
+# pushes versions.json to main with GITHUB_TOKEN (the GitHub Actions integration
+# cannot be added as a bypass actor on a repository ruleset -- the API rejects
+# it with "must be part of the ruleset source or owner organization"). Gating
+# here keeps `publish` working.
+#
+# The token: workflows triggered by Dependabot get a read-only GITHUB_TOKEN, so
+# `permissions` has to raise it explicitly. No secrets are involved, which is
+# the one thing Dependabot PRs cannot read.
+name: Dependabot auto-merge
+
+on: pull_request
+
+permissions:
+  # Specifying any permission zeroes the rest, so `checks` must be listed for
+  # the check-runs API below.
+  checks: read
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  automerge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # `gh pr checks --watch` cannot be used: this job's own check run is on
+      # the PR, so the watch would wait for itself. Poll the verify contexts by
+      # name instead, from the head commit's check runs.
+      - name: Wait for the verify matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # Exactly the three contexts `verify` produces. aarch64-darwin is not
+          # in the pull_request matrix (see update.yml), so waiting for it would
+          # never finish.
+          required=("verify x86_64-linux" "verify aarch64-linux" "verify x86_64-darwin")
+
+          for _ in $(seq 1 120); do
+            runs=$(gh api "repos/${REPO}/commits/${SHA}/check-runs?per_page=100")
+            pending=0
+            failed=0
+            for name in "${required[@]}"; do
+              line=$(jq -r --arg n "$name" \
+                '[.check_runs[] | select(.name == $n)] | last
+                 | if . == null then "missing" else "\(.status) \(.conclusion)" end' <<<"$runs")
+              case "$line" in
+                "completed success") ;;
+                "completed "*) echo "::error::${name}: ${line}"; failed=1 ;;
+                *) echo "${name}: ${line}"; pending=1 ;;
+              esac
+            done
+            if [[ "$failed" -eq 1 ]]; then
+              echo "::error::verify matrix failed; leaving the PR open"
+              exit 1
+            fi
+            if [[ "$pending" -eq 0 ]]; then
+              echo "verify matrix green on ${SHA}"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::timed out waiting for the verify matrix"
+          exit 1
+
+      - name: Squash merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # --match-head-commit: if Dependabot rebased meanwhile, the merge is
+          # refused instead of landing a tree the matrix never saw.
+          gh pr merge "$PR" --repo "$REPO" --squash --delete-branch \
+            --match-head-commit "$SHA"
