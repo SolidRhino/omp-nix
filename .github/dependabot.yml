@@ -1,0 +1,35 @@
+version: 2
+updates:
+  # Only the actions. Deliberately no `nix` ecosystem entry: it would rewrite
+  # flake.lock to the tip of nixos-unstable, which is the one thing this repo
+  # pins on purpose (see AGENTS.md). A nixpkgs bump buys nothing here -- the
+  # package fetches a prebuilt binary, so only stdenv/fetchurl/patchelf change --
+  # and current unstable has dropped x86_64-darwin outright (evaluating `hello`
+  # for that platform throws), a system this flake still declares.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+
+    # Every PR rebuilds the verify matrix, so the routine bumps travel together.
+    # install-nix-action is excluded: it cannot be upgraded today, and grouping
+    # it would make one blocked PR carry the others down with it.
+    groups:
+      actions:
+        patterns: ["*"]
+        exclude-patterns:
+          - cachix/install-nix-action
+
+    # v32 (2026-11-20) drops x86_64-darwin: no installer, no binaries, and the
+    # action stops testing the platform. This flake still declares x86_64-darwin
+    # and build-check still builds it, so a major bump fails `check
+    # x86_64-darwin` by design -- there is nothing to merge until that job goes.
+    # Minor and patch updates on v31 stay enabled (v31.11.5 shipped 2026-11-11,
+    # so the branch is alive). Drop this entry when macos-15-intel leaves the
+    # matrix, or pin that job to a per-job v31 ref if you want v32 sooner.
+    ignore:
+      - dependency-name: cachix/install-nix-action
+        update-types: ["version-update:semver-major"]
+
+    open-pull-requests-limit: 2
