@@ -1,4 +1,9 @@
-# Squash-merges Dependabot PRs once the verify matrix is green.
+# Squash-merges Dependabot patch and minor PRs once the verify matrix is green.
+#
+# Only patch/minor: dependabot.yml ignores a major only for install-nix-action,
+# so every other action could otherwise land a breaking major unattended. The
+# fetch-metadata step below is the general filter; the ignore entry narrows the
+# one bump that cannot be taken at all yet.
 #
 # Deliberately no branch protection / ruleset with required status checks: a
 # ruleset's required_status_checks blocks direct pushes, and the update pipeline
@@ -31,10 +36,45 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # No secrets: a Dependabot PR's token cannot read them, and
+      # fetch-metadata only needs the public PR/commit data.
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ github.token }}
+
+      # `update-type` alone is not enough: maxSemver() (output.ts) collapses the
+      # bundle to the highest recognised type, dropping entries whose type is
+      # empty or unknown, so `minor + ''` still reports minor. Check every
+      # entry instead, and treat an empty set as unsafe.
+      - name: Check every update type
+        id: gate
+        env:
+          DEPS: ${{ steps.meta.outputs.updated-dependencies-json }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEPS" ]]; then
+            echo "::notice::no updated-dependencies-json; leaving the PR open"
+            echo "safe=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          types=$(jq -r '[.[].updateType] | unique | join(", ")' <<<"$DEPS")
+          if jq -e 'length > 0 and all(.[];
+                .updateType == "version-update:semver-patch"
+                or .updateType == "version-update:semver-minor")' <<<"$DEPS" >/dev/null; then
+            echo "safe=true" >> "$GITHUB_OUTPUT"
+            echo "all updates patch/minor: ${types}"
+          else
+            echo "safe=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::update types [${types}] -- leaving the PR open"
+          fi
+
       # `gh pr checks --watch` cannot be used: this job's own check run is on
       # the PR, so the watch would wait for itself. Poll the verify contexts by
       # name instead, from the head commit's check runs.
       - name: Wait for the verify matrix
+        if: steps.gate.outputs.safe == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -75,6 +115,7 @@ jobs:
           exit 1
 
       - name: Squash merge
+        if: steps.gate.outputs.safe == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
