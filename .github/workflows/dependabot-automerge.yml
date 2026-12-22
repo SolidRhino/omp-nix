@@ -40,7 +40,7 @@ jobs:
       # fetch-metadata only needs the public PR/commit data.
       - name: Fetch Dependabot metadata
         id: meta
-        uses: dependabot/fetch-metadata@v2
+        uses: dependabot/fetch-metadata@v3
         with:
           github-token: ${{ github.token }}
 
