@@ -78,7 +78,9 @@ tree in scope, and that the rendered YAML file is not forced (which `--all-syste
   `callPackage`-style argument sets (no `overrideAttrs` chains). Follow the surrounding style.
 - **Shell:** bash 4+ (uses `declare -A`), `set -euo pipefail`, and
   `cd "$(dirname "${BASH_SOURCE[0]}")/.."` so the script always runs from the repo root.
-  Dependencies: `curl`, `jq`, `nix` (`nix-prefetch-url`, `nix hash convert`).
+  Dependencies: `curl`, `jq`, `nix` (`nix-prefetch-url`, `nix hash convert`). The release lookup
+  is unauthenticated locally (60 requests/hour per IP) and uses `GITHUB_TOKEN` when CI exports it —
+  shared runner IPs otherwise hit that cap and fail with `curl: (22) 403`.
 - **Hashes are SRI** (`sha256-...=`): `nix-prefetch-url --type sha256` → `nix hash convert
   --hash-algo sha256 --to sri`. `fetchurl` consumes them directly.
 - **Version comparison is exact string equality** on the tag with a leading `v` stripped — no
@@ -168,10 +170,20 @@ release the same way a real build break does. `retry-capacity` separates the two
 jobs and re-dispatches `workflow_dispatch` with `-f retry=<n>` only when no job reports a real
 failure and at least one job matches the full shortfall signature — `conclusion: cancelled`,
 `runner_id == 0`, **and** zero steps. A `cancelled` job that had a runner, or any `failure`, is
-treated as a real break and is never retried. The cap is 3, and `retry` is validated as digits
-before it reaches arithmetic expansion. `workflow_dispatch` is the one event `GITHUB_TOKEN` may
-trigger; whether the bot token with `actions: write` can actually dispatch is only proven by a live
-retry, not by a local `gh` call (which uses your own credentials).
+treated as a real break and is never retried. When no job matches that signature it exits 0 (the
+matrix decided normally), so the job's red/`skipped` state never depends on a guess. The cap is 3,
+and `retry` is validated as digits before it reaches arithmetic expansion. `workflow_dispatch` is
+the one event `GITHUB_TOKEN` may trigger; whether the bot token with `actions: write` can actually
+dispatch is only proven by a live retry, not by a local `gh` call (which uses your own credentials).
+
+Its `if:` deliberately does **not** test `needs.build-check.result`: when a matrix leg is cancelled
+before a runner is acquired, GitHub still reports the aggregate result as `success` (community
+discussion #211624) while `publish` is skipped by the real conclusion. Gating on that result made
+the retry job skip in exactly the case it exists for (run 50920897910). The gate is
+`always() && needs.update.outputs.needs_update == 'true' && needs.publish.result != 'success' &&
+github.ref == 'refs/heads/main'`, and the per-job API read makes the actual decision. Never
+"simplify" it back to a `needs.build-check.result` comparison without re-testing a real cancelled
+leg — `actionlint` and the YAML both accept the broken version.
 
 Gaps to keep in mind: release verification builds every declared system, but the push/PR `verify`
 matrix skips aarch64-darwin for now, so a Darwin-arm regression only shows up on the update path.

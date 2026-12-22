@@ -7,7 +7,18 @@ REPO="can1357/oh-my-pi"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 
 echo "Fetching latest release from ${REPO}..."
-RELEASE_JSON=$(curl -fsSL "${API_URL}")
+# Unauthenticated REST calls are capped at 60/hour per IP, which the shared
+# hosted-runner addresses exhaust; CI then dies with `curl: (22) 403`. Use the
+# workflow token when it is present and stay unauthenticated locally.
+if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+  if ! RELEASE_JSON=$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" "${API_URL}"); then
+    echo "Failed to fetch ${API_URL} with GITHUB_TOKEN set." >&2
+    exit 1
+  fi
+elif ! RELEASE_JSON=$(curl -fsSL "${API_URL}"); then
+  echo "Failed to fetch ${API_URL} anonymously; 403 means the 60/hour rate limit was hit." >&2
+  exit 1
+fi
 
 TAG=$(echo "${RELEASE_JSON}" | jq -r '.tag_name')
 VERSION="${TAG#v}"

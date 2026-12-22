@@ -87,6 +87,9 @@ jobs:
 
       - name: Run update script
         id: update
+        env:
+          # 60 anonymous REST calls/hour per IP is not enough on shared runners.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set +e
           chmod +x ./scripts/update.sh
@@ -216,12 +219,18 @@ jobs:
   # a real build failure is never retried and capacity trouble self-heals in
   # minutes instead of two hours.
   retry-capacity:
-    needs: [update, build-check]
-    # Explicit results: a cancelled runner does not reliably satisfy failure().
+    needs: [update, build-check, publish]
+    # No `needs.build-check.result` test on purpose: when a matrix leg is
+    # cancelled before a runner is acquired, GitHub leaves the aggregate result
+    # at `success` (community discussion #211624) even though `publish` is
+    # skipped by the real conclusion. The condition would therefore never fire
+    # on the exact failure this job exists for. The step below reads the
+    # individual jobs from the API and decides; it exits 0 when there is
+    # nothing to retry.
     if: >-
       always()
       && needs.update.outputs.needs_update == 'true'
-      && (needs.build-check.result == 'failure' || needs.build-check.result == 'cancelled')
+      && needs.publish.result != 'success'
       && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -261,8 +270,10 @@ jobs:
             exit 1
           fi
           if [[ "${shortfall}" -eq 0 ]]; then
-            echo "::error::no job reported a capacity shortfall; nothing to retry"
-            exit 1
+            # Every leg acquired a runner, so the matrix decided normally and
+            # any failure is already reported by its own job.
+            echo "::notice::no capacity shortfall; nothing to retry"
+            exit 0
           fi
 
           next=$(( ${RETRY:-0} + 1 ))
