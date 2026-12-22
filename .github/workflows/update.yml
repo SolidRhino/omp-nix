@@ -283,7 +283,10 @@ jobs:
           fi
 
           echo "::notice::runner capacity shortfall; re-dispatching (retry ${next}/3)"
-          gh workflow run update.yml --ref main -f "retry=${next}"
+          # -R is required: this job has no checkout, so gh cannot infer the
+          # repository from the working directory and dies with
+          # "fatal: not a git repository".
+          gh workflow run update.yml -R "${GITHUB_REPOSITORY}" --ref main -f "retry=${next}"
 
   # Repairs the one failure the job graph cannot: a pushed pin whose release was
   # never created. Reads origin/main, never the working tree, so a build or push
