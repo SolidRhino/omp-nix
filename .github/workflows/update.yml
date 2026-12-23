@@ -48,7 +48,7 @@ jobs:
           - { os: macos-15-intel, system: x86_64-darwin }
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
       - name: Build and smoke test
         run: |
           set -euo pipefail
@@ -81,7 +81,7 @@ jobs:
       release_url: ${{ steps.update.outputs.release_url }}
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
 
@@ -143,7 +143,7 @@ jobs:
           - { os: macos-15-intel, system: x86_64-darwin }
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
       - uses: actions/download-artifact@v8
         with:
           name: versions-manifest

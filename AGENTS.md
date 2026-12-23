@@ -119,8 +119,13 @@ Five places must stay in lockstep or evaluation/build breaks:
   `origin/main`). Only `refs/heads/main` may run the write jobs. `publish` checks out `github.sha`
   and pushes with `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved
   during the matrix the push fails instead of publishing a tree nobody built. Cron
-  `17 */2 * * *`; `concurrency: {group: ci-<ref>, cancel-in-progress: false}`;
-  `actions/checkout@v4`, `cachix/install-nix-action@v31`.
+  `17 */2 * * *`; `concurrency: {group: ci-<ref>, cancel-in-progress: false}`.
+  Third-party actions are pinned to full commit SHAs with a `# vX.Y.Z` comment
+  (`cachix/install-nix-action`, `dependabot/fetch-metadata`); the first-party
+  `actions/*` stay on moving major tags. Dependabot rewrites the SHA and comment
+  together, so never edit a pin by hand without the matching SHA — resolve it with
+  `git ls-remote <repo> 'refs/tags/vX.Y.Z^{}' 'refs/tags/vX.Y.Z'` and take the `^{}`
+  line when present (annotated tag: that is the commit, the other is the tag object).
 - `versions.json`, `flake.lock` — generated/pinned state; edit only via the script or `nix flake
   update`.
 
