@@ -123,8 +123,9 @@ A GitHub Actions workflow runs every two hours (and on manual trigger) to check 
 1. Fetches the latest release assets (skipping the run if upstream has not uploaded them yet)
 2. Computes Nix hashes for each platform
 3. Updates `versions.json`
-4. Builds and smoke-tests all four platforms (`omp --version` must report the new version, then `omp --smoke-test`)
+4. Builds and smoke-tests both Linux platforms before anything is pushed (`omp --version` must report the new version, then `omp --smoke-test`)
 5. Commits the update and creates a GitHub Release
+6. Builds and smoke-tests both macOS platforms afterwards, as a separate non-blocking check — hosted macOS runners are not a release gate because they intermittently never get acquired
 
 Every push and pull request also builds the pinned version (macOS arm64 excepted while its runners
 are unreliable), and a scheduled job recreates the GitHub Release if a run pushed `versions.json`

@@ -5,11 +5,6 @@ on:
     # Upstream publishes several releases per day; poll every two hours.
     - cron: '17 */2 * * *'
   workflow_dispatch:
-    inputs:
-      retry:
-        description: 'Internal retry counter set by retry-capacity; leave empty'
-        required: false
-        default: ''
   push:
     branches: [main]
   pull_request:
@@ -22,11 +17,12 @@ env:
   UPSTREAM: can1357/oh-my-pi
 
 jobs:
-  # Human pushes and PRs: build the pinned version on three of the four systems.
-  # aarch64-darwin sits out here (see the matrix note); the release gate below
-  # still covers every declared system.
+  # Human pushes and PRs: build the pinned version on Linux, plus one Intel macOS
+  # leg as a cheap Darwin canary. aarch64-darwin sits out because macos-latest
+  # arm64 never got a runner often enough to keep pushes green.
   # Note: pushes made with GITHUB_TOKEN do not trigger workflows, so automation
-  # updates are verified by the `build-check` matrix inside the update run.
+  # updates are verified by `build-check` (Linux) inside the update run, and by
+  # `ci-followup`'s `darwin-check` after it publishes.
   verify:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
     name: verify ${{ matrix.system }}
@@ -40,10 +36,10 @@ jobs:
         include:
           - { os: ubuntu-latest, system: x86_64-linux }
           - { os: ubuntu-24.04-arm, system: aarch64-linux }
-          # aarch64-darwin is temporarily omitted here only: macos-latest arm64
-          # repeatedly never got a runner (cancelled, runner_id 0, zero steps)
-          # after ~15 minutes, which turned every push red for no build reason.
-          # It stays in build-check, which gates releases.
+          # aarch64-darwin is omitted here only: macos-latest arm64 repeatedly
+          # never got a runner (cancelled, runner_id 0, zero steps) after ~15
+          # minutes, which turned every push red for no build reason. It is
+          # covered after a release by ci-followup.yml's darwin-check.
           # Re-add: - { os: macos-latest, system: aarch64-darwin }
           - { os: macos-15-intel, system: x86_64-darwin }
     steps:
@@ -122,9 +118,13 @@ jobs:
           path: versions.json
           retention-days: 1
 
-  # Nothing is pushed until every declared system builds and passes the runtime
-  # gates. A green x86_64-linux build says nothing about the Darwin wrapper or
-  # the aarch64-linux interpreter patch.
+  # The release gate covers the two Linux systems. macOS is deliberately not
+  # part of it: a hosted macOS runner that is never acquired reports `cancelled`
+  # with zero steps, which blocks `publish` exactly like a broken build and cost
+  # upstream versions 19.8.7, 19.8.8 and 19.8.11 outright (both macOS labels went
+  # missing in turn, so dropping one of them would not have helped). The Darwin
+  # wrapper is still built and smoke-tested for every declared system, by
+  # `ci-followup.yml` after this workflow completes — as a signal, not a gate.
   build-check:
     needs: update
     if: needs.update.outputs.needs_update == 'true'
@@ -139,8 +139,6 @@ jobs:
         include:
           - { os: ubuntu-latest, system: x86_64-linux }
           - { os: ubuntu-24.04-arm, system: aarch64-linux }
-          - { os: macos-latest, system: aarch64-darwin }
-          - { os: macos-15-intel, system: x86_64-darwin }
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
@@ -192,15 +190,49 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # A capacity-shortfall rerun re-executes this job. If the bump already
+          # landed, pushing again would fail as non-fast-forward even though the
+          # work is done; the release step below is the only part left to redo.
+          if git fetch --depth=1 origin main >/dev/null 2>&1 \
+             && [[ "$(git show origin/main:versions.json | jq -r '.ompVersions.version')" == "$VERSION" ]]; then
+            sha=$(git rev-parse origin/main)
+            echo "::notice::${VERSION} is already on main; reusing ${sha}"
+            echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+            mkdir -p published-sha
+            echo "${sha}" > published-sha/sha
+            exit 0
+          fi
+
           git add versions.json
           git commit \
             -m "⬆️ chore(deps): update oh-my-pi to ${VERSION}" \
             -m "Upstream changelog: ${CHANGELOG_URL}"
           # Deliberately no --rebase: if main moved during the matrix run, a
-          # rebase would push a tree the four jobs never built. Fail here and let
-          # the next scheduled run redo the update from the new base.
+          # rebase would push a tree the jobs never built. Fail here and let the
+          # next scheduled run redo the update from the new base.
           git push origin HEAD:main
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          sha=$(git rev-parse HEAD)
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          mkdir -p published-sha
+          echo "${sha}" > published-sha/sha
+
+      # The one durable pointer to the commit this run published. `ci-followup`
+      # reads it instead of guessing from main's tip: between this push and that
+      # workflow's inspect job main can advance (a human push, the next
+      # schedule), and `HEAD~1` would then point at the wrong commit. Uploaded
+      # before the release so a run that pushes and then dies still hands the
+      # exact SHA to the Darwin check.
+      - name: Record the pushed SHA
+        if: steps.push.outputs.sha != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: published-sha
+          path: published-sha/
+          retention-days: 3
+          # A rerun re-executes this job; without this the upload fails on the
+          # artifact the previous attempt left behind.
+          overwrite: true
 
       - name: Create release
         env:
@@ -209,84 +241,20 @@ jobs:
           SHA: ${{ steps.push.outputs.sha }}
         run: |
           set -euo pipefail
+          # Same reason as the artifact: a rerun reaches this step with the
+          # release already created by the previous attempt.
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            echo "::notice::release v${VERSION} already exists"
+            exit 0
+          fi
           gh release create "v${VERSION}" --target "${SHA}" \
             --title "oh-my-pi ${VERSION}" \
             --notes "Upstream release: https://github.com/${UPSTREAM}/releases/tag/v${VERSION}"
 
-  # A runner that is never acquired reports `cancelled` with zero steps, which
-  # looks identical to a build break to the job graph: publish is skipped and the
-  # update waits a full schedule cycle. Re-dispatch only in that case, capped, so
-  # a real build failure is never retried and capacity trouble self-heals in
-  # minutes instead of two hours.
-  retry-capacity:
-    needs: [update, build-check, publish]
-    # No `needs.build-check.result` test on purpose: when a matrix leg is
-    # cancelled before a runner is acquired, GitHub leaves the aggregate result
-    # at `success` (community discussion #211624) even though `publish` is
-    # skipped by the real conclusion. The condition would therefore never fire
-    # on the exact failure this job exists for. The step below reads the
-    # individual jobs from the API and decides; it exits 0 when there is
-    # nothing to retry.
-    if: >-
-      always()
-      && needs.update.outputs.needs_update == 'true'
-      && needs.publish.result != 'success'
-      && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Re-dispatch when no runner was ever acquired
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RETRY: ${{ github.event.inputs.retry }}
-        run: |
-          set -euo pipefail
-
-          # Dispatch input, so validate before it reaches arithmetic expansion.
-          if [[ -n "${RETRY}" && ! "${RETRY}" =~ ^[0-9]+$ ]]; then
-            echo "::error::retry input must be a non-negative integer, got '${RETRY}'"
-            exit 1
-          fi
-
-          jobs=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --paginate)
-
-          # A hosted runner that is never acquired is cancelled, has no runner id
-          # and never runs a step. Anything else is a real failure.
-          bad=$(jq '[.jobs[]
-            | select(.conclusion == "failure" or .conclusion == "cancelled")
-            | select(.conclusion != "cancelled" or .runner_id != 0 or (.steps | length) != 0)]
-            | length' <<<"$jobs")
-          shortfall=$(jq '[.jobs[]
-            | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)]
-            | length' <<<"$jobs")
-          echo "real_failures=${bad} capacity_shortfall=${shortfall}"
-
-          if [[ "${bad}" -gt 0 ]]; then
-            echo "::error::${bad} job(s) acquired a runner or reported failure; not retrying"
-            exit 1
-          fi
-          if [[ "${shortfall}" -eq 0 ]]; then
-            # Every leg acquired a runner, so the matrix decided normally and
-            # any failure is already reported by its own job.
-            echo "::notice::no capacity shortfall; nothing to retry"
-            exit 0
-          fi
-
-          next=$(( ${RETRY:-0} + 1 ))
-          if [[ "${next}" -gt 3 ]]; then
-            echo "::error::still no runner after ${RETRY} retries; deferring to the next schedule"
-            exit 1
-          fi
-
-          echo "::notice::runner capacity shortfall; re-dispatching (retry ${next}/3)"
-          # -R is required: this job has no checkout, so gh cannot infer the
-          # repository from the working directory and dies with
-          # "fatal: not a git repository".
-          gh workflow run update.yml -R "${GITHUB_REPOSITORY}" --ref main -f "retry=${next}"
+  # Capacity shortfalls are handled by `ci-followup.yml`, not here: a running
+  # workflow cannot re-run its own jobs (the API answers 403 "This workflow is
+  # already running"), so the retry has to fire from a `workflow_run` workflow
+  # once this run has completed.
 
   # Repairs the one failure the job graph cannot: a pushed pin whose release was
   # never created. Reads origin/main, never the working tree, so a build or push

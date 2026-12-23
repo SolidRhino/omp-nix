@@ -112,14 +112,14 @@ Five places must stay in lockstep or evaluation/build breaks:
   they explain the primary regression mode.
 - `scripts/update.sh` — the whole update algorithm; exit code 3 has a matching handler in
   `.github/workflows/update.yml`.
-- `.github/workflows/update.yml` — six jobs: `verify` (push/PR matrix), `update` (schedule/dispatch:
-  runs the script, uploads `versions.json` as an artifact), `build-check` (matrix over all four
-  systems against that artifact), `publish` (push + release, only if every system passed),
-  `retry-capacity`, and `reconcile-release` (`if: always()`, recreates a missing release from
-  `origin/main`). Only `refs/heads/main` may run the write jobs. `publish` checks out `github.sha`
-  and pushes with `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved
-  during the matrix the push fails instead of publishing a tree nobody built. Cron
-  `17 */2 * * *`; `concurrency: {group: ci-<ref>, cancel-in-progress: false}`.
+- `.github/workflows/update.yml` — four jobs: `verify` (push/PR matrix), `update` (schedule/dispatch:
+  runs the script, uploads `versions.json` as an artifact), `build-check` (the two Linux systems
+  against that artifact), and `publish` (push + release, only if both Linux systems passed), plus
+  `reconcile-release` (`if: always()`, recreates a missing release from `origin/main`). Only
+  `refs/heads/main` may run the write jobs. `publish` checks out `github.sha` and pushes with
+  `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved during the matrix
+  the push fails instead of publishing a tree nobody built. Cron `17 */2 * * *`;
+  `concurrency: {group: ci-<ref>, cancel-in-progress: false}`.
   Third-party actions are pinned to full commit SHAs with a `# vX.Y.Z` comment
   (`cachix/install-nix-action`, `dependabot/fetch-metadata`); the first-party
   `actions/*` stay on moving major tags. Dependabot rewrites the SHA and comment
@@ -169,31 +169,54 @@ nix build .#oh-my-pi --print-build-logs
 
 ### Runner-capacity failures
 
-A hosted runner that is never acquired reports `cancelled` with **zero steps** and `runner_id: 0`
-(e.g. `macos-latest` arm64 under load). Because `publish` needs `build-check`, that blocks the
-release the same way a real build break does. `retry-capacity` separates the two: it reads the run's
-jobs and re-dispatches `workflow_dispatch` with `-f retry=<n>` only when no job reports a real
-failure and at least one job matches the full shortfall signature — `conclusion: cancelled`,
-`runner_id == 0`, **and** zero steps. A `cancelled` job that had a runner, or any `failure`, is
-treated as a real break and is never retried. When no job matches that signature it exits 0 (the
-matrix decided normally), so the job's red/`skipped` state never depends on a guess. The cap is 3,
-and `retry` is validated as digits before it reaches arithmetic expansion. `workflow_dispatch` is
-the one event `GITHUB_TOKEN` may trigger; whether the bot token with `actions: write` can actually
-dispatch is only proven by a live retry, not by a local `gh` call (which uses your own credentials).
+A hosted runner that is never acquired reports `cancelled` with **zero steps** and `runner_id: 0`.
+Both macOS labels do this in turn — on 2026-12-23 the `macos-15-intel` pool was healthy for four
+consecutive runs while `macos-latest` was not, then the two swapped — so removing one leg would not
+unblock anything. It cost upstream versions 19.8.7, 19.8.8 and 19.8.11 outright, and GitHub's own
+job annotation confirms the cause: `The job was not acquired by Runner of type hosted even after
+multiple attempts`, after 901 s with zero steps.
 
-Its `if:` deliberately does **not** test `needs.build-check.result`: when a matrix leg is cancelled
-before a runner is acquired, GitHub still reports the aggregate result as `success` (community
-discussion #211624) while `publish` is skipped by the real conclusion. Gating on that result made
-the retry job skip in exactly the case it exists for (run 50920897910). The gate is
-`always() && needs.update.outputs.needs_update == 'true' && needs.publish.result != 'success' &&
-github.ref == 'refs/heads/main'`, and the per-job API read makes the actual decision. Never
-"simplify" it back to a `needs.build-check.result` comparison without re-testing a real cancelled
-leg — `actionlint` and the YAML both accept the broken version.
+Two deliberate consequences:
 
-Gaps to keep in mind: release verification builds every declared system, but the push/PR `verify`
-matrix skips aarch64-darwin for now, so a Darwin-arm regression only shows up on the update path.
-The only runtime assertions are the version string plus `--smoke-test`, so deeper subcommand
-behavior can regress green; and a malformed `versions.json` surfaces only as a build/eval failure.
-After changing the update path, confirm `versions.json` still regenerates and `nix build` still
-evaluates — a wrong hash fails at
+1. **macOS is not a release gate.** `build-check` covers the two Linux systems, so a macOS capacity
+   shortfall cannot block `publish`. `ci-followup.yml`'s `darwin-check` still builds and smoke-tests
+   both Darwin systems, as a signal; nothing waits on it. The gate is therefore "every system that
+   can be scheduled on Linux"; the Darwin wrapper is verified after the fact.
+
+   The handoff is an artifact, not a guess about main. `publish` writes the SHA it pushed to
+   `published-sha/sha` and uploads it *before* creating the release, so a run that pushes and then
+   dies still hands it over. `ci-followup` downloads that artifact by `run-id` and checks out
+   `published_sha` in both Darwin legs. Never derive it from main's tip: main can advance between
+   the push and the follow-up run (a human push, the next schedule), which makes any `HEAD~1` test
+   wrong and would build an unpinned commit. The SHA is validated as 40 hex chars and confirmed to
+   exist via the commits API before it is used.
+2. **The retry is a separate workflow.** A running workflow cannot re-run its own jobs: the API
+   answers `403 This workflow is already running`. `.github/workflows/ci-followup.yml` triggers on
+   `workflow_run: [CI] completed` and classifies the run's jobs from the API: any `failure`, or any
+   `cancelled` job that had a runner or ran a step, is a real break and vetoes the retry; only
+   `cancelled` + `runner_id == 0` + zero steps counts as a shortfall. It then calls
+   `POST runs/{id}/rerun-failed-jobs`, which re-queues the cancelled legs and runs their dependents
+   (`publish`) while carrying the successful ones over — so the four asset downloads and SRI hashes
+   are not repeated. Attempts are capped at 3 (`github.event.workflow_run.run_attempt`), and
+   `workflow_run` only fires for a workflow file that exists on the default branch — so the retry
+   only takes effect from the first `CI` run after this file is merged.
+
+   Because `publish` is now re-executed by such a rerun, every step in it is idempotent: the push
+   step reuses the commit already on main when `versions.json` there already carries `VERSION`,
+   the artifact upload passes `overwrite: true`, and `gh release create` is skipped when the
+   release exists. Anything added to `publish` must keep that property, or a capacity retry turns
+   into a red run for no reason.
+
+Never gate on `needs.build-check.result`: when a matrix leg is cancelled before a runner is
+acquired, GitHub still reports the aggregate result as `success` (community discussion #211624)
+while `publish` is skipped by the real conclusion. Never move the retry back inside `update.yml` —
+`actionlint` and the YAML both accept the version that can only ever 403.
+
+Gaps to keep in mind: the push/PR `verify` matrix still omits aarch64-darwin and still includes
+`macos-15-intel`, so a capacity shortfall can turn a human push red even though it no longer stops
+a release; re-add aarch64-darwin to `verify` once its runners are reliable. Darwin-arm regressions
+appear only in `ci-followup` (after a release) or on the local build. The only runtime assertions
+are the version string plus `--smoke-test`, so deeper subcommand behavior can regress green; and a
+malformed `versions.json` surfaces only as a build/eval failure. After changing the update path,
+confirm `versions.json` still regenerates and `nix build` still evaluates — a wrong hash fails at
 fetch time.

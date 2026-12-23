@@ -1,0 +1,198 @@
+# Runs after every `CI` run from main. Two jobs, both keyed on what the run's
+# jobs actually say, because the aggregate conclusions lie:
+#
+#   * a matrix leg that never acquired a hosted runner reports `cancelled` with
+#     zero steps, and GitHub still leaves the aggregate result at `success`
+#     (community discussion #211624) while `publish` is skipped;
+#   * so neither `conclusion` nor `needs.*.result` separates "no capacity" from
+#     "build broken". The per-job API read below does.
+#
+# The retry lives here and not in `update.yml` because a running workflow cannot
+# re-run its own jobs: `POST runs/{id}/rerun-failed-jobs` answers 403 "This
+# workflow is already running" until the run completes.
+#
+# `workflow_run` only fires for a workflow file that exists on the default
+# branch, so this takes effect on the first run after it is merged.
+name: CI follow-up
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ci-followup-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  # One API read, two decisions. Everything downstream is a plain `if:` on an
+  # output, so no job re-derives the classification.
+  inspect:
+    if: github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      action: ${{ steps.classify.outputs.action }}
+      pin_landed: ${{ steps.classify.outputs.pin_landed }}
+      published_sha: ${{ steps.classify.outputs.published_sha }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      # `publish` pushes the bump with GITHUB_TOKEN, which cannot trigger a
+      # workflow, so this run's own SHA never contains it. The only exact source
+      # is the artifact `publish` uploads right after pushing: main's tip can
+      # advance between that push and this job (a human push, the next
+      # schedule), which would make any `HEAD~1` guess wrong.
+      - name: Download the published SHA, if any
+        id: artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: published-sha
+          path: published-sha
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Classify the run's jobs
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          jobs=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" --paginate)
+
+          # A hosted runner that is never acquired is `cancelled`, has no runner
+          # id, and never runs a step. Anything else that did not succeed is a
+          # real failure: a `cancelled` job that had a runner, any `failure`, or
+          # a step that actually ran.
+          bad=$(jq '[.jobs[]
+            | select(.conclusion == "failure" or .conclusion == "cancelled")
+            | select(.conclusion != "cancelled" or .runner_id != 0 or (.steps | length) != 0)]
+            | length' <<<"$jobs")
+          shortfall=$(jq '[.jobs[]
+            | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)]
+            | length' <<<"$jobs")
+          # The push is the only proof a pin landed; the artifact is the only
+          # exact record of which commit it was. A rerun re-uploads it, so the
+          # newest file wins: `download-artifact` overwrites the same path.
+          pin_landed=false
+          published_sha=""
+          if [[ -s published-sha/sha ]]; then
+            candidate=$(tr -d '[:space:]' < published-sha/sha)
+            if [[ "${candidate}" =~ ^[0-9a-f]{40}$ ]]; then
+              # Confirm it is a real commit on main that carries the pin, not a
+              # stale or truncated file.
+              if gh api "repos/${GITHUB_REPOSITORY}/commits/${candidate}" \
+                   --jq '.sha' >/dev/null 2>&1; then
+                pin_landed=true
+                published_sha="${candidate}"
+              else
+                echo "::warning::published-sha ${candidate} is not a commit in this repository; ignoring"
+              fi
+            else
+              echo "::warning::published-sha does not look like a commit SHA; ignoring"
+            fi
+          fi
+
+          echo "real_failures=${bad} capacity_shortfall=${shortfall} pin_landed=${pin_landed} published_sha=${published_sha:-none} attempt=${ATTEMPT}"
+
+          action=skip
+          if [[ "${bad}" -gt 0 ]]; then
+            reason="${bad} job(s) acquired a runner or reported failure; not retrying"
+          elif [[ "${shortfall}" -eq 0 ]]; then
+            reason="no capacity shortfall; nothing to retry"
+          elif [[ "${ATTEMPT}" -ge 3 ]]; then
+            # Same cap as before: attempts 1..3 may retry, so a run gets four
+            # attempts in total. The next schedule is the real backstop.
+            reason="still no runner after ${ATTEMPT} attempts; deferring to the next schedule"
+          else
+            action=rerun
+            reason="${shortfall} job(s) never acquired a runner; re-running the failed jobs"
+          fi
+
+          {
+            echo "action=${action}"
+            echo "pin_landed=${pin_landed}"
+            echo "published_sha=${published_sha}"
+            echo "reason=${reason}"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "${action}" == rerun ]]; then
+            echo "::notice::${reason}"
+          else
+            echo "::warning::${reason}"
+          fi
+
+  # Re-running the failed jobs re-queues the cancelled legs and runs their
+  # dependents (`publish`), carrying the successful ones over, so the four asset
+  # downloads and SRI hashes are not repeated.
+  retry:
+    needs: inspect
+    if: needs.inspect.outputs.action == 'rerun'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Re-run the failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # Explicit repo in the path: there is no checkout here, so nothing
+          # would infer it.
+          gh api -X POST \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs" \
+            --silent
+          echo "::notice::re-queued the jobs that never got a runner (run ${RUN_ID})"
+
+  # The Darwin wrapper is built and smoke-tested here instead of inside the
+  # release gate. This is a signal, not a gate: nothing waits on it, so a
+  # macOS capacity shortfall can no longer stop a release, while a real Darwin
+  # break still shows up on the commit. Checks out the exact SHA `publish`
+  # recorded, never main's tip, so the build is of the published pin even if
+  # main has moved on by the time a macOS runner is free.
+  darwin-check:
+    needs: inspect
+    if: needs.inspect.outputs.pin_landed == 'true'
+    name: check ${{ matrix.system }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, system: aarch64-darwin }
+          - { os: macos-15-intel, system: x86_64-darwin }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.inspect.outputs.published_sha }}
+          # Nothing here pushes; a `workflow_run` job holding a write token in
+          # .git/config is exactly the shape a poisoned build step wants.
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: Build and smoke test
+        run: |
+          set -euo pipefail
+          want=$(jq -r '.ompVersions.version' versions.json)
+          echo "verifying oh-my-pi $want on ${{ matrix.system }}"
+          nix build .#oh-my-pi --print-build-logs
+          got=$(./result/bin/omp --version)
+          echo "binary reports: $got"
+          reported=${got##*/}
+          if [[ "$reported" != "$want" ]]; then
+            echo "::error::expected omp $want, got '$got' (a Bun version here means the .bun section was stripped)"
+            exit 1
+          fi
+          ./result/bin/omp --smoke-test
