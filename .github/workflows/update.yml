@@ -1,3 +1,11 @@
+# Release pipeline only: schedule and manual dispatch. Human pushes and PRs are
+# built by `verify.yml` — a separate workflow on purpose, so a verify leg waiting
+# on a macOS runner cannot hold this workflow's concurrency slot and stall a
+# scheduled publish.
+#
+# Note: pushes made with GITHUB_TOKEN do not trigger workflows, so automation
+# updates are verified by `build-check` (Linux) inside the update run, and by
+# `ci-followup`'s `darwin-check` after it publishes.
 name: CI
 
 on:
@@ -5,9 +13,6 @@ on:
     # Upstream publishes several releases per day; poll every two hours.
     - cron: '17 */2 * * *'
   workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -17,56 +22,10 @@ env:
   UPSTREAM: can1357/oh-my-pi
 
 jobs:
-  # Human pushes and PRs: build the pinned version on Linux, plus one Intel macOS
-  # leg as a cheap Darwin canary. aarch64-darwin sits out because macos-latest
-  # arm64 never got a runner often enough to keep pushes green.
-  # Note: pushes made with GITHUB_TOKEN do not trigger workflows, so automation
-  # updates are verified by `build-check` (Linux) inside the update run, and by
-  # `ci-followup`'s `darwin-check` after it publishes.
-  verify:
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    name: verify ${{ matrix.system }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, system: x86_64-linux }
-          - { os: ubuntu-24.04-arm, system: aarch64-linux }
-          # aarch64-darwin is omitted here only: macos-latest arm64 repeatedly
-          # never got a runner (cancelled, runner_id 0, zero steps) after ~15
-          # minutes, which turned every push red for no build reason. It is
-          # covered after a release by ci-followup.yml's darwin-check.
-          # Re-add: - { os: macos-latest, system: aarch64-darwin }
-          - { os: macos-15-intel, system: x86_64-darwin }
-    steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-      - name: Build and smoke test
-        run: |
-          set -euo pipefail
-          nix build .#oh-my-pi --print-build-logs
-          want=$(jq -r '.ompVersions.version' versions.json)
-          got=$(./result/bin/omp --version)
-          echo "binary reports: $got"
-          # Compare the exact suffix after "omp/": a substring test would accept
-          # 19.8.20 or 21.9.8.2 for an expected 19.8.2.
-          reported=${got##*/}
-          if [[ "$reported" != "$want" ]]; then
-            echo "::error::expected omp $want, got '$got' (a Bun version here means the .bun section was stripped)"
-            exit 1
-          fi
-          ./result/bin/omp --smoke-test
-
   update:
     # Only the default branch may publish; a dispatch on a feature branch must
     # not write versions.json or create releases.
-    if: >-
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -254,10 +213,7 @@ jobs:
   # failure can never publish a version that is not on main.
   reconcile-release:
     needs: [update, publish]
-    if: >-
-      always()
-      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main'
+    if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -112,15 +112,22 @@ Five places must stay in lockstep or evaluation/build breaks:
   they explain the primary regression mode.
 - `scripts/update.sh` — the whole update algorithm; exit code 3 has a matching handler in
   `.github/workflows/update.yml`.
-- `.github/workflows/update.yml` — four jobs: `verify` (push/PR matrix), `update` (schedule/dispatch:
+- `.github/workflows/update.yml` — the release pipeline, four jobs: `update` (schedule/dispatch:
   runs the script, uploads `versions.json` as an artifact), `build-check` (the two Linux systems
-  against that artifact), and `publish` (push + release, only if both Linux systems passed), plus
+  against that artifact), `publish` (push + release, only if both Linux systems passed), and
   `reconcile-release` (`if: always()`, recreates a missing release from `origin/main`). Only
   `refs/heads/main` may run the write jobs. `publish` checks out `github.sha` and pushes with
   `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved during the matrix
-  the push fails instead of publishing a tree nobody built. Cron `17 */2 * * *`;
-  `concurrency: {group: ci-<ref>, cancel-in-progress: false}`.
-  Third-party actions are pinned to full commit SHAs with a `# vX.Y.Z` comment
+  the push fails instead of publishing a tree nobody built. Cron `17 */2 * * *`; triggers are
+  `schedule` + `workflow_dispatch` only.
+- `.github/workflows/verify.yml` — push/PR builds, in a **separate workflow with its own
+  concurrency group** (`verify-<ref>`, not `ci-<ref>`). Load-bearing: when both shared `ci-<ref>`
+  with `cancel-in-progress: false`, a verify run held the main slot for as long as its slowest leg
+  waited. Observed on run 51416307253: queued on `verify x86_64-darwin` from 19:14, still
+  unresolved after >20 min on attempt 2, which by construction blocks any schedule run created in
+  that window. A canary must never be able to delay a release. `ci-followup` keys on
+  `ci-followup-<run id>`, so it never collides either.
+- Third-party actions are pinned to full commit SHAs with a `# vX.Y.Z` comment
   (`cachix/install-nix-action`, `dependabot/fetch-metadata`); the first-party
   `actions/*` stay on moving major tags. Dependabot rewrites the SHA and comment
   together, so never edit a pin by hand without the matching SHA — resolve it with
@@ -135,13 +142,13 @@ Five places must stay in lockstep or evaluation/build breaks:
   pre-commit config — do not add one incidentally.
 - `nixpkgs` follows `nixos-unstable`; `flake.lock` pins the resolved revision. Only
   `versions.json` is committed by CI.
-- CI builds `ubuntu-latest` (x86_64-linux), `ubuntu-24.04-arm` (aarch64-linux), `macos-latest`
-  (aarch64-darwin) and `macos-15-intel` (x86_64-darwin) before any automation push (`build-check`).
-  The push/PR `verify` matrix currently omits **aarch64-darwin** because `macos-latest` arm64
-  repeatedly never received a runner; it must be re-added once that is reliable. Pushes made by
-  `GITHUB_TOKEN` do not trigger workflows, which is why the update flow runs its matrix as
-  `build-check` inside the same run. Local builds remain the fastest way to check a platform before
-  pushing.
+- `build-check` builds `ubuntu-latest` (x86_64-linux) and `ubuntu-24.04-arm` (aarch64-linux) before
+  any automation push. The two Darwin systems are no longer part of the release gate; they are
+  built after a release by `ci-followup.yml`'s `darwin-check`. `verify.yml` covers Linux plus
+  `macos-15-intel` and omits **aarch64-darwin** because `macos-latest` arm64 repeatedly never
+  received a runner; it must be re-added once that is reliable. Pushes made by `GITHUB_TOKEN` do
+  not trigger workflows, which is why the update flow runs its matrix as `build-check` inside the
+  same run. Local builds remain the fastest way to check a platform before pushing.
 - Automation commit format (opencommit style, emoji first): subject
   `⬆️ chore(deps): update oh-my-pi to <version>`, body `Upstream changelog: <url>`.
   Upstream has no `CHANGELOG.md`; the release notes are the changelog.
@@ -215,10 +222,11 @@ acquired, GitHub still reports the aggregate result as `success` (community disc
 while `publish` is skipped by the real conclusion. Never move the retry back inside `update.yml` —
 `actionlint` and the YAML both accept the version that can only ever 403.
 
-Gaps to keep in mind: the push/PR `verify` matrix still omits aarch64-darwin and still includes
-`macos-15-intel`, so a capacity shortfall can turn a human push red even though it no longer stops
-a release; re-add aarch64-darwin to `verify` once its runners are reliable. Darwin-arm regressions
-appear only in `ci-followup` (after a release) or on the local build. The only runtime assertions
+Gaps to keep in mind: `verify.yml` still omits aarch64-darwin and still includes `macos-15-intel`,
+so a capacity shortfall can turn a human push red; it can no longer delay a release, because the
+two workflows no longer share a concurrency group. Re-add aarch64-darwin to `verify` once its
+runners are reliable. Darwin-arm regressions appear only in `ci-followup` (after a release) or on
+the local build. The only runtime assertions
 are the version string plus `--smoke-test`, so deeper subcommand behavior can regress green; and a
 malformed `versions.json` surfaces only as a build/eval failure. After changing the update path,
 confirm `versions.json` still regenerates and `nix build` still evaluates — a wrong hash fails at

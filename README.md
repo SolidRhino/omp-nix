@@ -128,8 +128,10 @@ A GitHub Actions workflow runs every two hours (and on manual trigger) to check 
 6. Builds and smoke-tests both macOS platforms afterwards, as a separate non-blocking check — hosted macOS runners are not a release gate because they intermittently never get acquired
 
 Every push and pull request also builds the pinned version (macOS arm64 excepted while its runners
-are unreliable), and a scheduled job recreates the GitHub Release if a run pushed `versions.json`
-but failed before publishing it.
+are unreliable), in a workflow of its own so a slow macOS leg cannot delay a scheduled release. A
+scheduled job recreates the GitHub Release if a run pushed `versions.json` but failed before
+publishing it, and a macOS capacity shortfall on a release run is retried by re-running only the
+jobs that never got a runner.
 
 ## Manual update
 
