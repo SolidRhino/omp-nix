@@ -80,6 +80,29 @@ jobs:
           shortfall=$(jq '[.jobs[]
             | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)]
             | length' <<<"$jobs")
+
+          # A person cancelling a run leaves a cancelled job with the same shape
+          # as a runner that was never acquired (`cancelled`, runner_id 0, no
+          # steps). Run 51416307253 proved the cost: a manual cancel was read as
+          # a shortfall and the run restarted, fighting the operator. GitHub
+          # records the difference only in the check-run annotation, so retry
+          # ONLY on positive evidence: every cancelled job must carry "not
+          # acquired by Runner". Anything else -- a "canceled by @user" note, a
+          # missing annotation, a failed API read -- skips the retry and leaves
+          # it to the next schedule. Absence of evidence is not capacity.
+          capacity_evidence=true
+          if [[ "${shortfall}" -gt 0 ]]; then
+            for job_id in $(jq -r '.jobs[]
+              | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)
+              | .id' <<<"$jobs"); do
+              messages=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${job_id}/annotations" \
+                --jq '.[].message' 2>/dev/null || true)
+              if ! grep -qi 'not acquired by runner' <<<"${messages}"; then
+                capacity_evidence=false
+                echo "::notice::job ${job_id} was cancelled without a capacity annotation: ${messages:-<none>}"
+              fi
+            done
+          fi
           # The push is the only proof a pin landed; the artifact is the only
           # exact record of which commit it was. A rerun re-uploads it, so the
           # newest file wins: `download-artifact` overwrites the same path.
@@ -102,11 +125,13 @@ jobs:
             fi
           fi
 
-          echo "real_failures=${bad} capacity_shortfall=${shortfall} pin_landed=${pin_landed} published_sha=${published_sha:-none} attempt=${ATTEMPT}"
+          echo "real_failures=${bad} capacity_shortfall=${shortfall} capacity_evidence=${capacity_evidence} pin_landed=${pin_landed} published_sha=${published_sha:-none} attempt=${ATTEMPT}"
 
           action=skip
           if [[ "${bad}" -gt 0 ]]; then
             reason="${bad} job(s) acquired a runner or reported failure; not retrying"
+          elif [[ "${capacity_evidence}" != true ]]; then
+            reason="cancelled jobs do not carry a runner-capacity annotation; not retrying"
           elif [[ "${shortfall}" -eq 0 ]]; then
             reason="no capacity shortfall; nothing to retry"
           elif [[ "${ATTEMPT}" -gt 3 ]]; then

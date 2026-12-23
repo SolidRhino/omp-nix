@@ -208,6 +208,15 @@ Two deliberate consequences:
    `workflow_run` only fires for a workflow file that exists on the default branch — so the retry
    only takes effect from the first `CI` run after this file is merged.
 
+   A manual cancel has the **same** job shape as a capacity shortfall (`cancelled`,
+   `runner_id: 0`, zero steps). Run 51416307253 showed the failure mode: cancelling it by hand made
+   `ci-followup` restart it, fighting the operator. The only discriminator GitHub exposes is the
+   check-run annotation — `The job was not acquired by Runner of type hosted...` for capacity,
+   `The run was canceled by @user.` for a person. The classifier therefore retries only on
+   **positive** evidence: every shortfall-shaped job must carry the capacity annotation. A manual
+   cancel, an empty annotation list, or a failed annotation read all skip the retry. Never invert
+   this to "retry unless it says cancelled by a user": absence of an annotation is not capacity.
+
    A capacity retry re-executes `publish`, so its release-side steps must be repeatable: the
    artifact upload passes `overwrite: true` and `gh release create` is skipped when the release
    exists. The commit step deliberately has **no** "versions.json on main already carries VERSION,
