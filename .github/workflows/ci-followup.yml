@@ -109,9 +109,10 @@ jobs:
             reason="${bad} job(s) acquired a runner or reported failure; not retrying"
           elif [[ "${shortfall}" -eq 0 ]]; then
             reason="no capacity shortfall; nothing to retry"
-          elif [[ "${ATTEMPT}" -ge 3 ]]; then
-            # Same cap as before: attempts 1..3 may retry, so a run gets four
-            # attempts in total. The next schedule is the real backstop.
+          elif [[ "${ATTEMPT}" -gt 3 ]]; then
+            # Attempts 1..3 may re-run, so a run gets four attempts in total --
+            # the same budget the old retry-capacity job had (retry 0..3).
+            # The next schedule is the real backstop past that.
             reason="still no runner after ${ATTEMPT} attempts; deferring to the next schedule"
           else
             action=rerun

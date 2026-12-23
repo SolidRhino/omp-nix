@@ -191,19 +191,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # A capacity-shortfall rerun re-executes this job. If the bump already
-          # landed, pushing again would fail as non-fast-forward even though the
-          # work is done; the release step below is the only part left to redo.
-          if git fetch --depth=1 origin main >/dev/null 2>&1 \
-             && [[ "$(git show origin/main:versions.json | jq -r '.ompVersions.version')" == "$VERSION" ]]; then
-            sha=$(git rev-parse origin/main)
-            echo "::notice::${VERSION} is already on main; reusing ${sha}"
-            echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-            mkdir -p published-sha
-            echo "${sha}" > published-sha/sha
-            exit 0
-          fi
-
+          # No "versions.json on main already carries VERSION, so reuse main's
+          # SHA" shortcut: that would attach the release and the Darwin check to
+          # a tree the Linux gate never built in this run. If main advanced with
+          # the same version, the push below is rejected and
+          # `reconcile-release` creates the missing release from origin/main —
+          # an honest red instead of a release pointing at untested code.
           git add versions.json
           git commit \
             -m "⬆️ chore(deps): update oh-my-pi to ${VERSION}" \

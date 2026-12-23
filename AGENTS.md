@@ -201,11 +201,14 @@ Two deliberate consequences:
    `workflow_run` only fires for a workflow file that exists on the default branch — so the retry
    only takes effect from the first `CI` run after this file is merged.
 
-   Because `publish` is now re-executed by such a rerun, every step in it is idempotent: the push
-   step reuses the commit already on main when `versions.json` there already carries `VERSION`,
-   the artifact upload passes `overwrite: true`, and `gh release create` is skipped when the
-   release exists. Anything added to `publish` must keep that property, or a capacity retry turns
-   into a red run for no reason.
+   A capacity retry re-executes `publish`, so its release-side steps must be repeatable: the
+   artifact upload passes `overwrite: true` and `gh release create` is skipped when the release
+   exists. The commit step deliberately has **no** "versions.json on main already carries VERSION,
+   so reuse main's SHA" shortcut — that would attach the release and the Darwin check to a tree the
+   Linux gate never built in this run. A rejected push is the correct outcome there;
+   `reconcile-release` creates the missing release from `origin/main`. The retry budget is four
+   attempts total (attempts 1-3 may re-run, `run_attempt > 3` defers to the next schedule), the
+   same as the removed `retry-capacity` job's retry 0..3.
 
 Never gate on `needs.build-check.result`: when a matrix leg is cancelled before a runner is
 acquired, GitHub still reports the aggregate result as `success` (community discussion #211624)
