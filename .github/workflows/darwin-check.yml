@@ -1,0 +1,103 @@
+# The Darwin wrapper build, kept out of every other workflow's job graph.
+#
+# Why it is separate: these legs run on hosted macOS, which intermittently never
+# acquires a runner. A cancelled leg with no runner leaves the whole run
+# `failure` while `needs.*.result` still says `success` (community discussion
+# #211624), and it arrives ~15 minutes after the job was queued. Keeping it here
+# means that noise cannot (a) fail the release retry workflow or (b) be mistaken
+# for one of its matrix legs.
+#
+# This is a signal, not a gate: nothing waits on it, so macOS capacity can never
+# stop a release. A real Darwin break still shows up on the commit it published.
+name: Darwin check
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: darwin-check-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  # `publish` writes the SHA it pushed to this artifact before creating the
+  # release. Reading it back is the only exact way to build the published pin:
+  # main's tip can advance between that push and this workflow.
+  inspect:
+    if: github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      published_sha: ${{ steps.read.outputs.published_sha }}
+    steps:
+      - name: Download the published SHA, if any
+        id: artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: published-sha
+          path: published-sha
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Validate it
+        id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=""
+          if [[ -s published-sha/sha ]]; then
+            candidate=$(tr -d '[:space:]' < published-sha/sha)
+            if [[ "${candidate}" =~ ^[0-9a-f]{40}$ ]] \
+               && gh api "repos/${GITHUB_REPOSITORY}/commits/${candidate}" --jq '.sha' >/dev/null 2>&1; then
+              sha="${candidate}"
+            else
+              echo "::warning::published-sha is not a commit in this repository; skipping"
+            fi
+          fi
+          echo "published_sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "published_sha=${sha:-none}"
+
+  check:
+    needs: inspect
+    if: needs.inspect.outputs.published_sha != ''
+    name: check ${{ matrix.system }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, system: aarch64-darwin }
+          - { os: macos-15-intel, system: x86_64-darwin }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.inspect.outputs.published_sha }}
+          # Nothing here pushes; a `workflow_run` job holding a write token in
+          # .git/config is exactly the shape a poisoned build step wants.
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: Build and smoke test
+        run: |
+          set -euo pipefail
+          want=$(jq -r '.ompVersions.version' versions.json)
+          echo "verifying oh-my-pi $want on ${{ matrix.system }}"
+          nix build .#oh-my-pi --print-build-logs
+          got=$(./result/bin/omp --version)
+          echo "binary reports: $got"
+          reported=${got##*/}
+          if [[ "$reported" != "$want" ]]; then
+            echo "::error::expected omp $want, got '$got' (a Bun version here means the .bun section was stripped)"
+            exit 1
+          fi
+          ./result/bin/omp --smoke-test

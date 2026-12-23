@@ -120,6 +120,11 @@ Five places must stay in lockstep or evaluation/build breaks:
   `git push origin HEAD:main` — **never** `git pull --rebase`, so if main moved during the matrix
   the push fails instead of publishing a tree nobody built. Cron `17 */2 * * *`; triggers are
   `schedule` + `workflow_dispatch` only.
+- `.github/workflows/darwin-check.yml` — the non-blocking Darwin signal, on the same
+  `workflow_run: [CI] completed` trigger as `ci-followup.yml`, in its own concurrency group
+  (`darwin-check-<run id>`). Its `check` legs are cancelled by macOS capacity shortfalls, which
+  would make any run that contains them conclude `failure`; that is why they are not jobs in
+  `ci-followup`. Reads the `published-sha` artifact so it builds the published commit.
 - `.github/workflows/verify.yml` — push/PR builds, in a **separate workflow with its own
   concurrency group** (`verify-<ref>`, not `ci-<ref>`). Load-bearing: when both shared `ci-<ref>`
   with `cancel-in-progress: false`, a verify run held the main slot for as long as its slowest leg
@@ -144,7 +149,7 @@ Five places must stay in lockstep or evaluation/build breaks:
   `versions.json` is committed by CI.
 - `build-check` builds `ubuntu-latest` (x86_64-linux) and `ubuntu-24.04-arm` (aarch64-linux) before
   any automation push. The two Darwin systems are no longer part of the release gate; they are
-  built after a release by `ci-followup.yml`'s `darwin-check`. `verify.yml` covers Linux plus
+  built after a release by `darwin-check.yml`. `verify.yml` covers Linux plus
   `macos-15-intel` and omits **aarch64-darwin** because `macos-latest` arm64 repeatedly never
   received a runner; it must be re-added once that is reliable. Pushes made by `GITHUB_TOKEN` do
   not trigger workflows, which is why the update flow runs its matrix as `build-check` inside the
@@ -186,13 +191,19 @@ multiple attempts`, after 901 s with zero steps.
 Two deliberate consequences:
 
 1. **macOS is not a release gate.** `build-check` covers the two Linux systems, so a macOS capacity
-   shortfall cannot block `publish`. `ci-followup.yml`'s `darwin-check` still builds and smoke-tests
-   both Darwin systems, as a signal; nothing waits on it. The gate is therefore "every system that
-   can be scheduled on Linux"; the Darwin wrapper is verified after the fact.
+   shortfall cannot block `publish`. `darwin-check.yml` still builds and smoke-tests both Darwin
+   systems, as a signal; nothing waits on it. The gate is therefore "every system that can be
+   scheduled on Linux"; the Darwin wrapper is verified after the fact.
+
+   It is its **own workflow**, not a job in `ci-followup.yml`. Run 51424004316 showed why: the
+   `inspect` job classified the CI run at 19:53:27 while the Darwin legs only started at 19:53:30,
+   so the classifier saw them as `queued`; 15 minutes later they were cancelled for lack of a
+   runner and that run ended `failure`. Putting the signal inside the retry workflow meant every
+   release produced a red `CI follow-up` run for a reason unrelated to retrying.
 
    The handoff is an artifact, not a guess about main. `publish` writes the SHA it pushed to
    `published-sha/sha` and uploads it *before* creating the release, so a run that pushes and then
-   dies still hands it over. `ci-followup` downloads that artifact by `run-id` and checks out
+   dies still hands it over. `darwin-check.yml` downloads that artifact by `run-id` and checks out
    `published_sha` in both Darwin legs. Never derive it from main's tip: main can advance between
    the push and the follow-up run (a human push, the next schedule), which makes any `HEAD~1` test
    wrong and would build an unpinned commit. The SHA is validated as 40 hex chars and confirmed to
