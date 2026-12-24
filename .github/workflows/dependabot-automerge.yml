@@ -82,9 +82,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Exactly the three contexts `verify` produces. aarch64-darwin is not
-          # in the pull_request matrix (see update.yml), so waiting for it would
-          # never finish.
+          # Keep the existing three-context gate. Apple Silicon is also a
+          # Verify canary, but its scarce hosted runners must not stall these
+          # automatic patch/minor action updates indefinitely.
           required=("verify x86_64-linux" "verify aarch64-linux" "verify x86_64-darwin")
 
           for _ in $(seq 1 120); do

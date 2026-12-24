@@ -3,10 +3,8 @@
 # waiting on a macOS runner held the main slot and stalled the scheduled publish
 # run queued behind it. A canary must not be able to delay a release.
 #
-# macOS arm64 is omitted: macos-latest arm64 repeatedly never got a runner
-# (cancelled, runner_id 0, zero steps) after ~15 minutes, turning every push red
-# for no build reason. It is covered after a release by ci-followup.yml's
-# darwin-check. The Intel leg stays as a cheap Darwin canary.
+# Both native macOS architectures are checked on human changes as a signal.
+# Neither waits on, or competes with, the scheduled Linux release gate.
 name: Verify
 
 on:
@@ -34,15 +32,27 @@ jobs:
           - { os: ubuntu-latest, system: x86_64-linux }
           - { os: ubuntu-24.04-arm, system: aarch64-linux }
           - { os: macos-15-intel, system: x86_64-darwin }
+          - { os: macos-latest, system: aarch64-darwin }
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: Test updater and recovery policy
+        if: matrix.system == 'x86_64-linux'
+        run: |
+          python3 -B -m unittest discover -s tests -p 'test_*.py'
+          actual=$(nix hash convert --hash-algo sha256 --to sri "$(printf '%064d' 0)")
+          test "$actual" = 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+      - name: Evaluate all declared systems
+        if: matrix.system == 'x86_64-linux'
+        run: nix flake check --all-systems --no-build --no-update-lock-file
       - name: Build and smoke test
         run: |
           set -euo pipefail
-          nix build .#oh-my-pi --print-build-logs
+          test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "${{ matrix.system }}"
+          nix flake check --no-update-lock-file --print-build-logs
+          nix build .#oh-my-pi --no-update-lock-file --print-build-logs
           want=$(jq -r '.ompVersions.version' versions.json)
           got=$(./result/bin/omp --version)
           echo "binary reports: $got"

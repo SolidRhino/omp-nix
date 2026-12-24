@@ -23,21 +23,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # `publish` writes the SHA it pushed to this artifact before creating the
-  # release. Reading it back is the only exact way to build the published pin:
-  # main's tip can advance between that push and this workflow.
+  # New releases hand over their exact commit. No-op polls recover the latest
+  # published tag if its Darwin checks never ran or exhausted capacity retries.
   inspect:
-    if: github.event.workflow_run.head_branch == 'main'
+    if: github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
+      checks: read
       contents: read
     outputs:
       published_sha: ${{ steps.read.outputs.published_sha }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Download the published SHA, if any
-        id: artifact
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
@@ -46,24 +48,32 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
-      - name: Validate it
+      - name: Select and validate published target
         id: read
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           set -euo pipefail
-          sha=""
-          if [[ -s published-sha/sha ]]; then
-            candidate=$(tr -d '[:space:]' < published-sha/sha)
-            if [[ "${candidate}" =~ ^[0-9a-f]{40}$ ]] \
-               && gh api "repos/${GITHUB_REPOSITORY}/commits/${candidate}" --jq '.sha' >/dev/null 2>&1; then
-              sha="${candidate}"
-            else
-              echo "::warning::published-sha is not a commit in this repository; skipping"
-            fi
-          fi
+          sha=$(python3 -B scripts/darwin_target.py "$GITHUB_REPOSITORY" "$CI_CONCLUSION")
           echo "published_sha=${sha}" >> "$GITHUB_OUTPUT"
           echo "published_sha=${sha:-none}"
+          if [[ -n "$sha" ]]; then
+            mkdir -p darwin-target
+            printf '%s\n' "$sha" > darwin-target/sha
+          fi
+
+      # Marker is written before queuing either macOS runner. Later polls can
+      # distinguish untested capacity from success, manual cancellation or a
+      # genuine failure by reading this recorded run's job annotations.
+      - name: Record exact Darwin target
+        if: steps.read.outputs.published_sha != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: darwin-target-${{ steps.read.outputs.published_sha }}
+          path: darwin-target/sha
+          retention-days: 30
+          overwrite: true
 
   check:
     needs: inspect
@@ -92,7 +102,9 @@ jobs:
           set -euo pipefail
           want=$(jq -r '.ompVersions.version' versions.json)
           echo "verifying oh-my-pi $want on ${{ matrix.system }}"
-          nix build .#oh-my-pi --print-build-logs
+          test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "${{ matrix.system }}"
+          nix flake check --no-update-lock-file --print-build-logs
+          nix build .#oh-my-pi --no-update-lock-file --print-build-logs
           got=$(./result/bin/omp --version)
           echo "binary reports: $got"
           reported=${got##*/}

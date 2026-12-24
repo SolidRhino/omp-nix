@@ -5,7 +5,7 @@
 #
 # Note: pushes made with GITHUB_TOKEN do not trigger workflows, so automation
 # updates are verified by `build-check` (Linux) inside the update run, and by
-# `ci-followup`'s `darwin-check` after it publishes.
+# `darwin-check` after it publishes.
 name: CI
 
 on:
@@ -37,8 +37,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      - name: Test release updater and recovery policy
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py'
 
       - name: Run update script
         id: update
@@ -83,7 +83,7 @@ jobs:
   # upstream versions 19.8.7, 19.8.8 and 19.8.11 outright (both macOS labels went
   # missing in turn, so dropping one of them would not have helped). The Darwin
   # wrapper is still built and smoke-tested for every declared system, by
-  # `ci-followup.yml` after this workflow completes — as a signal, not a gate.
+  # `darwin-check.yml` after this workflow completes — as a signal, not a gate.
   build-check:
     needs: update
     if: needs.update.outputs.needs_update == 'true'
@@ -110,7 +110,9 @@ jobs:
           set -euo pipefail
           want=$(jq -r '.ompVersions.version' versions.json)
           echo "verifying oh-my-pi $want on ${{ matrix.system }}"
-          nix build .#oh-my-pi --print-build-logs
+          test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "${{ matrix.system }}"
+          nix flake check --no-update-lock-file --print-build-logs
+          nix build .#oh-my-pi --no-update-lock-file --print-build-logs
           got=$(./result/bin/omp --version)
           echo "binary reports: $got"
           # Compare the exact suffix after "omp/": a substring test would accept
@@ -169,7 +171,7 @@ jobs:
           mkdir -p published-sha
           echo "${sha}" > published-sha/sha
 
-      # The one durable pointer to the commit this run published. `ci-followup`
+      # The one durable pointer to the commit this run published. `darwin-check`
       # reads it instead of guessing from main's tip: between this push and that
       # workflow's inspect job main can advance (a human push, the next
       # schedule), and `HEAD~1` would then point at the wrong commit. Uploaded
@@ -191,6 +193,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.update.outputs.version }}
           SHA: ${{ steps.push.outputs.sha }}
+          CHANGELOG_URL: ${{ needs.update.outputs.release_url }}
         run: |
           set -euo pipefail
           # Same reason as the artifact: a rerun reaches this step with the
@@ -201,7 +204,7 @@ jobs:
           fi
           gh release create "v${VERSION}" --target "${SHA}" \
             --title "oh-my-pi ${VERSION}" \
-            --notes "Upstream release: https://github.com/${UPSTREAM}/releases/tag/v${VERSION}"
+            --notes "Upstream release: ${CHANGELOG_URL}"
 
   # Capacity shortfalls are handled by `ci-followup.yml`, not here: a running
   # workflow cannot re-run its own jobs (the API answers 403 "This workflow is
@@ -230,7 +233,14 @@ jobs:
           set -euo pipefail
           git fetch --depth=1 origin +refs/heads/main:refs/remotes/origin/main
           sha=$(git rev-parse origin/main)
-          version=$(git show origin/main:versions.json | jq -r '.ompVersions.version')
+          manifest=$(git show origin/main:versions.json)
+          version=$(jq -r '.ompVersions.version' <<<"$manifest")
+          asset=$(jq -r '.ompVersions.urls.linux.x86_64.url' <<<"$manifest")
+          prefix="https://github.com/${UPSTREAM}/releases/download/"
+          tag=${asset#"$prefix"}
+          tag=${tag%/omp-linux-x64}
+          [[ "$asset" == "${prefix}${tag}/omp-linux-x64" && "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ && "${tag#v}" == "$version" ]]
+          release_url="https://github.com/${UPSTREAM}/releases/tag/${tag}"
           echo "origin/main is ${sha} with oh-my-pi ${version}"
           if gh release view "v${version}" >/dev/null 2>&1; then
             echo "release v${version} already exists"
@@ -239,4 +249,4 @@ jobs:
           echo "::notice::creating missing release v${version} at ${sha}"
           gh release create "v${version}" --target "${sha}" \
             --title "oh-my-pi ${version}" \
-            --notes "Upstream release: https://github.com/${UPSTREAM}/releases/tag/v${version}"
+            --notes "Upstream release: ${release_url}"

@@ -1,24 +1,10 @@
-# Runs after every `CI` run from main and retries it when a leg never got a
-# runner. Keyed on what the run's jobs actually say, because the aggregate
-# conclusions lie:
-#
-#   * a matrix leg that never acquired a hosted runner reports `cancelled` with
-#     zero steps, and GitHub still leaves the aggregate result at `success`
-#     (community discussion #211624) while `publish` is skipped;
-#   * so neither `conclusion` nor `needs.*.result` separates "no capacity" from
-#     "build broken". The per-job API read below does.
-#
-# The retry lives here and not in `update.yml` because a running workflow cannot
-# re-run its own jobs: `POST runs/{id}/rerun-failed-jobs` answers 403 "This
-# workflow is already running" until the run completes.
-#
-# `workflow_run` only fires for a workflow file that exists on the default
-# branch, so this takes effect on the first run after it is merged.
+# Retry only positive hosted-runner acquisition failures after the original
+# run has completed. The release gate and Darwin signal remain independent.
 name: CI follow-up
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Darwin check]
     types: [completed]
 
 permissions: {}
@@ -28,18 +14,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # One API read, one decision. `retry` is a plain `if:` on the output, so it
-  # never re-derives the classification.
   inspect:
-    if: github.event.workflow_run.head_branch == 'main'
+    if: github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
+      checks: read # Required for check-run annotations, including capacity evidence.
+      contents: read
     outputs:
       action: ${{ steps.classify.outputs.action }}
-      reason: ${{ steps.classify.outputs.reason }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Classify the run's jobs
         id: classify
         env:
@@ -48,76 +36,14 @@ jobs:
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
           set -euo pipefail
-
-          jobs=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" --paginate)
-
-          # A hosted runner that is never acquired is `cancelled`, has no runner
-          # id, and never runs a step. Anything else that did not succeed is a
-          # real failure: a `cancelled` job that had a runner, any `failure`, or
-          # a step that actually ran.
-          bad=$(jq '[.jobs[]
-            | select(.conclusion == "failure" or .conclusion == "cancelled")
-            | select(.conclusion != "cancelled" or .runner_id != 0 or (.steps | length) != 0)]
-            | length' <<<"$jobs")
-          shortfall=$(jq '[.jobs[]
-            | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)]
-            | length' <<<"$jobs")
-
-          # A person cancelling a run leaves a cancelled job with the same shape
-          # as a runner that was never acquired (`cancelled`, runner_id 0, no
-          # steps). Run 51416307253 proved the cost: a manual cancel was read as
-          # a shortfall and the run restarted, fighting the operator. GitHub
-          # records the difference only in the check-run annotation, so retry
-          # ONLY on positive evidence: every cancelled job must carry "not
-          # acquired by Runner". Anything else -- a "canceled by @user" note, a
-          # missing annotation, a failed API read -- skips the retry and leaves
-          # it to the next schedule. Absence of evidence is not capacity.
-          capacity_evidence=true
-          if [[ "${shortfall}" -gt 0 ]]; then
-            for job_id in $(jq -r '.jobs[]
-              | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)
-              | .id' <<<"$jobs"); do
-              messages=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${job_id}/annotations" \
-                --jq '.[].message' 2>/dev/null || true)
-              if ! grep -qi 'not acquired by runner' <<<"${messages}"; then
-                capacity_evidence=false
-                echo "::notice::job ${job_id} was cancelled without a capacity annotation: ${messages:-<none>}"
-              fi
-            done
-          fi
-          echo "real_failures=${bad} capacity_shortfall=${shortfall} capacity_evidence=${capacity_evidence} attempt=${ATTEMPT}"
-
+          outcome=$(python3 -B scripts/runner_capacity.py "$GITHUB_REPOSITORY" "$RUN_ID")
           action=skip
-          if [[ "${bad}" -gt 0 ]]; then
-            reason="${bad} job(s) acquired a runner or reported failure; not retrying"
-          elif [[ "${capacity_evidence}" != true ]]; then
-            reason="cancelled jobs do not carry a runner-capacity annotation; not retrying"
-          elif [[ "${shortfall}" -eq 0 ]]; then
-            reason="no capacity shortfall; nothing to retry"
-          elif [[ "${ATTEMPT}" -gt 3 ]]; then
-            # Attempts 1..3 may re-run, so a run gets four attempts in total --
-            # the same budget the old retry-capacity job had (retry 0..3).
-            # The next schedule is the real backstop past that.
-            reason="still no runner after ${ATTEMPT} attempts; deferring to the next schedule"
-          else
+          if [[ "$outcome" == capacity && "$ATTEMPT" -le 3 ]]; then
             action=rerun
-            reason="${shortfall} job(s) never acquired a runner; re-running the failed jobs"
           fi
+          echo "action=${action}" >> "$GITHUB_OUTPUT"
+          echo "classification=${outcome}; attempt=${ATTEMPT}; action=${action}"
 
-          {
-            echo "action=${action}"
-            echo "reason=${reason}"
-          } >> "$GITHUB_OUTPUT"
-          if [[ "${action}" == rerun ]]; then
-            echo "::notice::${reason}"
-          else
-            echo "::warning::${reason}"
-          fi
-
-  # Re-running the failed jobs re-queues the cancelled legs and runs their
-  # dependents (`publish`), carrying the successful ones over, so the four asset
-  # downloads and SRI hashes are not repeated.
   retry:
     needs: inspect
     if: needs.inspect.outputs.action == 'rerun'
@@ -126,21 +52,11 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Re-run the failed jobs
+      - name: Re-run only the failed jobs
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
-          # Explicit repo in the path: there is no checkout here, so nothing
-          # would infer it.
-          gh api -X POST \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs" \
-            --silent
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs" --silent
           echo "::notice::re-queued the jobs that never got a runner (run ${RUN_ID})"
-
-  # The Darwin wrapper build lives in `darwin-check.yml`, a separate workflow on
-  # the same `workflow_run` trigger. It must not be a job here: hosted macOS
-  # legs intermittently never acquire a runner and conclude `cancelled` ~15 min
-  # later, which makes this run's conclusion `failure` for a reason that has
-  # nothing to do with the retry decision. Run 51424004316 did exactly that.
