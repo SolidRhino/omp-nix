@@ -147,7 +147,7 @@ of the release pipeline. CI builds the Nix module checks, including rendering
 and writing the Home Manager YAML to an isolated temporary home, and tests the
 release updater and capacity recovery logic. The Apple Silicon PR check is a
 canary; existing automatic Dependabot patch/minor merges retain their three
-required verification contexts.
+required verification contexts, but veto a completed real Apple Silicon failure.
 
 ## Manual update
 
