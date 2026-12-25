@@ -82,9 +82,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Exactly the three contexts `verify` produces. aarch64-darwin is not
-          # in the pull_request matrix (see update.yml), so waiting for it would
-          # never finish.
+          # Keep the existing three-context gate. Apple Silicon is also a
+          # Verify canary, but its scarce hosted runners must not stall these
+          # automatic patch/minor action updates indefinitely.
           required=("verify x86_64-linux" "verify aarch64-linux" "verify x86_64-darwin")
 
           for _ in $(seq 1 120); do
@@ -93,7 +93,7 @@ jobs:
             failed=0
             for name in "${required[@]}"; do
               line=$(jq -r --arg n "$name" \
-                '[.check_runs[] | select(.name == $n)] | last
+                '[.check_runs[] | select(.name == $n)] | sort_by(.id) | last
                  | if . == null then "missing" else "\(.status) \(.conclusion)" end' <<<"$runs")
               case "$line" in
                 "completed success") ;;
@@ -101,6 +101,24 @@ jobs:
                 *) echo "${name}: ${line}"; pending=1 ;;
               esac
             done
+            # A queued Apple Silicon canary is not an extra wait condition,
+            # but a completed real failure must never be knowingly merged.
+            arm=$(jq -c '[.check_runs[] | select(.name == "verify aarch64-darwin")] | sort_by(.id) | last // {}' <<<"$runs")
+            if [[ "$(jq -r '.status' <<<"$arm")" == completed ]]; then
+              conclusion=$(jq -r '.conclusion' <<<"$arm")
+              case "$conclusion" in
+                success|skipped|neutral) ;;
+                cancelled)
+                  id=$(jq -r '.id' <<<"$arm")
+                  messages=$(gh api "repos/${REPO}/check-runs/${id}/annotations" --paginate --jq '.[].message' 2>/dev/null || true)
+                  if ! grep -qi 'not acquired by runner' <<<"$messages" || grep -Eqi 'cancel(l)?ed by|manually cancel' <<<"$messages"; then
+                    echo "::error::Apple Silicon verification cancelled without positive capacity evidence"
+                    failed=1
+                  fi
+                  ;;
+                *) echo "::error::Apple Silicon verification: ${conclusion}"; failed=1 ;;
+              esac
+            fi
             if [[ "$failed" -eq 1 ]]; then
               echo "::error::verify matrix failed; leaving the PR open"
               exit 1

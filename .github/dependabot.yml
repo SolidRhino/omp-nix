@@ -1,11 +1,8 @@
 version: 2
 updates:
-  # Only the actions. Deliberately no `nix` ecosystem entry: it would rewrite
-  # flake.lock to the tip of nixos-unstable, which is the one thing this repo
-  # pins on purpose (see AGENTS.md). A nixpkgs bump buys nothing here -- the
-  # package fetches a prebuilt binary, so only stdenv/fetchurl/patchelf change --
-  # and current unstable has dropped x86_64-darwin outright (evaluating `hello`
-  # for that platform throws), a system this flake still declares.
+  # Only the actions. The modern nixpkgs input is upgraded deliberately and
+  # tested across all systems; the separate Intel Darwin revision stays pinned
+  # because newer unstable no longer evaluates that platform.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

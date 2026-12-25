@@ -15,7 +15,7 @@ forks of the same layout, so upstream's README/URLs are not authoritative for th
 
 ```
 can1357/oh-my-pi GitHub release (4 assets)
-        │  scripts/update.sh  (curl + jq + nix-prefetch-url)
+        │  scripts/update.sh  (GitHub SHA-256 digest, fallback prefetch)
         ▼
    versions.json  ──builtins.fromJSON──►  flake.nix
                                               │ platformMap: nix system → {url,hash}
@@ -41,18 +41,18 @@ script (the Mach-O binary is left byte-identical). Unsupported systems throw fro
 
 ## Key Directories
 
-Repo root is flat; `modules/` holds the two option modules. No `src/`, `lib/`, or tests.
+Repo root is flat; `modules/` holds the two option modules. `tests/` covers release update and runner-capacity recovery.
 
 | Path | Purpose |
 |------|---------|
-| `flake.nix` | Single input `nixpkgs` (unstable). `supportedSystems` (4), `forAllSystems = genAttrs`, `platformMap`, `packages.<system>.{default,oh-my-pi}`, `overlays.default` → `pkgs.oh-my-pi`, `homeManagerModules.default`/`.omp`, `nixosModules.default`/`.omp`, `checks.<system>.module-evaluates` |
+| `flake.nix` | Modern `nixpkgs` (unstable), separate `nixpkgs-intel` compatibility pin. `supportedSystems` (4), `forAllSystems = genAttrs`, `platformMap`, `packages.<system>.{default,oh-my-pi}`, `overlays.default` → `pkgs.oh-my-pi`, `homeManagerModules.default`/`.omp`, `nixosModules.default`/`.omp`, `checks.<system>.module-evaluates` |
 | `modules/home-manager.nix` | `programs.omp.{enable,package,settings}`; writes `~/.omp/agent/config.yml` as a writable copy via `home.activation` (a store symlink breaks omp's flock/rewrite) |
 | `modules/nixos.nix` | `programs.omp.{enable,package}` → `environment.systemPackages`. No `settings`: config is per user |
 | `package.nix` | `callPackage` args `version`/`url`/`nixHash`; two-stage derivation; Bun-preservation flags; per-OS install phase; `meta` (MIT, `mainProgram = "omp"`) |
 | `versions.json` | `ompVersions.version` + `urls.<os>.<arch>.{url,hash}`. The only file automation mutates |
 | `scripts/update.sh` | Polls the latest upstream release, maps assets, computes SRI hashes, rewrites `versions.json` |
 | `.github/workflows/update.yml` | Scheduled + manual update pipeline |
-| `flake.lock` | Pins `nixpkgs/nixos-unstable` (rev `d2339023`, 2026-05-15). CI never updates it |
+| `flake.lock` | Pins modern unstable and the original Intel Darwin compatibility revision `d2339023` (2026-05-15). CI never updates either |
 
 Absent: `LICENSE`, `apps`, `devShells`, `formatter`, lint/format config.
 
@@ -62,27 +62,30 @@ Absent: `LICENSE`, `apps`, `devShells`, `formatter`, lint/format config.
 nix build .#oh-my-pi                     # current system
 nix build .#oh-my-pi --system x86_64-darwin   # cross-check another arch (works on Apple Silicon)
 nix run .#oh-my-pi -- --version          # must print e.g. omp/19.8.2, NOT 1.3.x
-nix flake check --all-systems            # evaluate every declared system
+nix flake check --all-systems --no-build # evaluate every declared system
+nix flake check                         # build the native module checks
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 ./scripts/update.sh                      # regenerate versions.json from the latest release
 ```
 
 `nix flake check` evaluates (and, without `--no-build`, builds) `checks.<system>.module-evaluates`
-per system; it also silently skips systems incompatible with the host unless `--all-systems` is
-passed. The check stubs `home.packages` / `home.activation` / `environment.systemPackages` and runs
-bare `lib.evalModules`, so it proves both modules evaluate without home-manager or the NixOS module
-tree in scope, and that the rendered YAML file is not forced (which `--all-systems` cannot build).
+per system; it also builds `checks.<system>.module-config`, which exercises the rendered YAML in an
+isolated HOME. Use `--all-systems --no-build` for cross-platform evaluation. The evaluation check
+stubs `home.packages` / `home.activation` / `environment.systemPackages` and runs bare `lib.evalModules`,
+so it proves both modules evaluate without Home Manager or NixOS in scope.
 
 ## Code Conventions & Common Patterns
 
 - **Nix:** 2-space indent, `let ... in`, `lib.optional` for conditional deps, plain
   `callPackage`-style argument sets (no `overrideAttrs` chains). Follow the surrounding style.
-- **Shell:** bash 4+ (uses `declare -A`), `set -euo pipefail`, and
+- **Shell:** Bash compatible with the macOS system shell (indexed arrays), `set -euo pipefail`, and
   `cd "$(dirname "${BASH_SOURCE[0]}")/.."` so the script always runs from the repo root.
   Dependencies: `curl`, `jq`, `nix` (`nix-prefetch-url`, `nix hash convert`). The release lookup
   is unauthenticated locally (60 requests/hour per IP) and uses `GITHUB_TOKEN` when CI exports it —
   shared runner IPs otherwise hit that cap and fail with `curl: (22) 403`.
-- **Hashes are SRI** (`sha256-...=`): `nix-prefetch-url --type sha256` → `nix hash convert
-  --hash-algo sha256 --to sri`. `fetchurl` consumes them directly.
+- **Hashes are SRI** (`sha256-...=`): validated GitHub asset digests are converted using
+  `nix hash convert --hash-algo sha256 --to sri`; only a missing digest falls back to
+  `nix-prefetch-url --type sha256`. `fetchurl` verifies downloaded bytes at build time.
 - **Version comparison is exact string equality** on the tag with a leading `v` stripped — no
   semver logic, no range checks.
 - **Error handling in the update path:** missing upstream assets exit **3** ("not published yet",
@@ -99,8 +102,8 @@ tree in scope, and that the rendered YAML file is not forced (which `--all-syste
 
 Five places must stay in lockstep or evaluation/build breaks:
 
-1. `ASSET_MAP` in `scripts/update.sh` (asset basename → JSON key)
-2. The explicit `jq --arg` projection at the end of `scripts/update.sh`
+1. the indexed platform/architecture arrays in `scripts/update.sh`
+2. The manifest projection in that updater
 3. `versions.json` schema
 4. `supportedSystems` + `platformMap` in `flake.nix`
 5. The platform table in `README.md`
@@ -145,13 +148,12 @@ Five places must stay in lockstep or evaluation/build breaks:
 
 - **Nix is the sole build system** (flakes enabled). There is no formatter, devshell, linter, or
   pre-commit config — do not add one incidentally.
-- `nixpkgs` follows `nixos-unstable`; `flake.lock` pins the resolved revision. Only
-  `versions.json` is committed by CI.
-- `build-check` builds `ubuntu-latest` (x86_64-linux) and `ubuntu-24.04-arm` (aarch64-linux) before
-  any automation push. The two Darwin systems are no longer part of the release gate; they are
-  built after a release by `darwin-check.yml`. `verify.yml` covers Linux plus
-  `macos-15-intel` and omits **aarch64-darwin** because `macos-latest` arm64 repeatedly never
-  received a runner; it must be re-added once that is reliable. Pushes made by `GITHUB_TOKEN` do
+- `nixpkgs` tracks modern `nixos-unstable`; `nixpkgs-intel` deliberately pins the
+  former revision for Intel Darwin. Only `versions.json` is committed by release CI.
+- `build-check` builds and runs the native module checks on `ubuntu-latest` (x86_64-linux) and
+  `ubuntu-24.04-arm` (aarch64-linux) before any automation push. The two Darwin systems are not part
+  of the release gate; they are built after a release by `darwin-check.yml`. `verify.yml` covers
+  all four platforms as an independent signal. Pushes made by `GITHUB_TOKEN` do
   not trigger workflows, which is why the update flow runs its matrix as `build-check` inside the
   same run. Local builds remain the fastest way to check a platform before pushing.
 - Automation commit format (opencommit style, emoji first): subject
@@ -163,7 +165,8 @@ Five places must stay in lockstep or evaluation/build breaks:
 
 ## Testing & QA
 
-No test suite. Verification is runtime-only, in `.github/workflows/update.yml` after `nix build`:
+Unit tests cover the stable-release/digest update and runner-capacity recovery policies. Native CI
+executes module checks and, after `nix build`, the following runtime assertions:
 
 1. `./result/bin/omp --version` must report exactly the version from `versions.json` — the check
    strips everything before the last `/` and compares for equality, so `19.8.20` cannot satisfy
@@ -210,7 +213,7 @@ Two deliberate consequences:
    exist via the commits API before it is used.
 2. **The retry is a separate workflow.** A running workflow cannot re-run its own jobs: the API
    answers `403 This workflow is already running`. `.github/workflows/ci-followup.yml` triggers on
-   `workflow_run: [CI] completed` and classifies the run's jobs from the API: any `failure`, or any
+   `workflow_run: [CI, Darwin check] completed` and classifies the run's jobs from the API: any `failure`, or any
    `cancelled` job that had a runner or ran a step, is a real break and vetoes the retry; only
    `cancelled` + `runner_id == 0` + zero steps counts as a shortfall. It then calls
    `POST runs/{id}/rerun-failed-jobs`, which re-queues the cancelled legs and runs their dependents
@@ -242,12 +245,14 @@ acquired, GitHub still reports the aggregate result as `success` (community disc
 while `publish` is skipped by the real conclusion. Never move the retry back inside `update.yml` —
 `actionlint` and the YAML both accept the version that can only ever 403.
 
-Gaps to keep in mind: `verify.yml` still omits aarch64-darwin and still includes `macos-15-intel`,
-so a capacity shortfall can turn a human push red; it can no longer delay a release, because the
-two workflows no longer share a concurrency group. Re-add aarch64-darwin to `verify` once its
-runners are reliable. Darwin-arm regressions appear only in `ci-followup` (after a release) or on
-the local build. The only runtime assertions
-are the version string plus `--smoke-test`, so deeper subcommand behavior can regress green; and a
-malformed `versions.json` surfaces only as a build/eval failure. After changing the update path,
-confirm `versions.json` still regenerates and `nix build` still evaluates — a wrong hash fails at
-fetch time.
+The Darwin inspect job records `darwin-target-<sha>` before its matrix queues. A later successful
+no-op release poll resolves the latest published wrapper tag and validates the version manifest at
+that exact commit. It uses the recorded run and shared classifier to recover capacity-only cases
+(after the bounded retry series or a stale follow-up), never manual cancellations or real failures.
+The marker also avoids duplicate checks while a run is in progress or after success. Both workflows
+read check-run annotations with `checks: read`; only the separate retry job has `actions: write`.
+
+Gaps to keep in mind: a capacity shortfall can still turn a human push red, but verify never delays
+a scheduled release. The Apple Silicon verify canary is not an additional Dependabot merge gate.
+The OMP runtime assertions are version plus `--smoke-test`; deeper subcommand behavior can regress
+green. After changing the updater, run the unit tests and confirm Nix builds the pinned binaries.

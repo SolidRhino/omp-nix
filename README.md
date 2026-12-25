@@ -2,7 +2,7 @@
 
 Nix flake for [Oh My Pi](https://github.com/can1357/oh-my-pi) — a coding agent with the IDE wired in.
 
-Automatically tracks the latest release, polling upstream every two hours via CI.
+Automatically tracks the latest **published stable release**, polling upstream every two hours via CI.
 
 ## Usage
 
@@ -116,25 +116,50 @@ duplicate option definitions are an evaluation error.
 | Linux    | x86_64, aarch64 |
 | macOS    | x86_64, aarch64 |
 
+Linux and Apple Silicon use the modern locked `nixpkgs` input. Intel macOS uses
+an independent, explicitly pinned `nixpkgs-intel` revision because current
+unstable no longer evaluates that platform. Downstream flakes can keep
+`inputs.omp-nix.inputs.nixpkgs.follows = "nixpkgs";` without changing the Intel
+compatibility pin. An Intel host using the overlay still needs its own
+Intel-compatible `pkgs`.
+
 ## Auto-updates
 
 A GitHub Actions workflow runs every two hours (and on manual trigger) to check for new releases. When a new version is found, it:
 
-1. Fetches the latest release assets (skipping the run if upstream has not uploaded them yet)
-2. Computes Nix hashes for each platform
-3. Updates `versions.json`
-4. Builds and smoke-tests both Linux platforms before anything is pushed (`omp --version` must report the new version, then `omp --smoke-test`)
-5. Commits the update and creates a GitHub Release
-6. Builds and smoke-tests both macOS platforms afterwards, as a separate non-blocking check — hosted macOS runners are not a release gate because they intermittently never get acquired
+1. Selects the latest published stable release (skips incomplete asset sets).
+2. Validates all four asset URLs and SHA-256 digests from GitHub; older assets without a digest are prefetched. Nix verifies the pinned digests when fetching the binaries.
+3. Atomically updates `versions.json`.
+4. Builds and tests both Linux systems before pushing: Nix module checks, exact `omp --version`, and `omp --smoke-test`.
+5. Pushes the exact tested tree and creates a GitHub Release; a concurrent change on main rejects the push rather than rebasing an untested tree.
+6. Builds and tests both macOS systems afterwards, as a separate non-blocking check of the exact published commit. Hosted macOS runner capacity is not a release gate.
 
-Every push and pull request also builds the pinned version (macOS arm64 excepted while its runners
-are unreliable), in a workflow of its own so a slow macOS leg cannot delay a scheduled release. A
-scheduled job recreates the GitHub Release if a run pushed `versions.json` but failed before
-publishing it, and a macOS capacity shortfall on a release run is retried by re-running only the
-jobs that never got a runner.
+Capacity-only cancellations with positive GitHub runner-acquisition annotations
+are retried up to three times (four attempts total). A later successful
+release poll without a new version can recover a previously unverified
+published release, but skips tests already in progress, successful tests,
+actual failures, and manual cancellations. It uses a recorded target SHA,
+never a guessed main tip. A scheduled job also recreates a missing GitHub
+Release for a version already pushed on main.
+
+Every human push and pull request builds all four supported platforms independently
+of the release pipeline. CI builds the Nix module checks, including rendering
+and writing the Home Manager YAML to an isolated temporary home, and tests the
+release updater and capacity recovery logic. The Apple Silicon PR check is a
+canary; existing automatic Dependabot patch/minor merges retain their three
+required verification contexts, but veto a completed real Apple Silicon failure.
 
 ## Manual update
 
+The updater needs Bash, `curl`, `jq` and Nix (including `nix-prefetch-url` for
+older assets). It works with the system Bash on macOS as well.
+
 ```bash
-./scripts/update.sh
+bash scripts/update.sh
+nix flake check --all-systems --no-build --no-update-lock-file
+nix flake check --no-update-lock-file
+nix build .#oh-my-pi
+./result/bin/omp --version
+./result/bin/omp --smoke-test
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
